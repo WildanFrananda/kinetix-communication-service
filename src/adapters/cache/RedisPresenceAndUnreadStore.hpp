@@ -99,7 +99,7 @@ class RedisPresenceAndUnreadStore final : public ports::IPresenceAndUnreadStore 
         };
 
         Kind kind{Kind::kNull};
-        std::string text;
+        std::string text{};
         std::int64_t integer{0};
     };
 

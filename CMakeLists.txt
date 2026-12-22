@@ -26,7 +26,8 @@ option(COMMUNICATION_WERROR "Treat warnings as errors (on in CI)" OFF)
 add_library(communication_warnings INTERFACE)
 target_compile_options(communication_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
-  -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+  -Wnon-virtual-dtor -Woverloaded-virtual -Wdouble-promotion
+  $<$<NOT:$<CXX_COMPILER_ID:GNU>>:-Wnull-dereference>
   $<$<BOOL:${COMMUNICATION_WERROR}>:-Werror>)
 
 

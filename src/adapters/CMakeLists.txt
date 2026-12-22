@@ -1,10 +1,38 @@
+foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  if(DEFINED CMAKE_MAP_IMPORTED_CONFIG_${_cfg}
+     AND NOT "None" IN_LIST CMAKE_MAP_IMPORTED_CONFIG_${_cfg}
+     AND NOT "NONE" IN_LIST CMAKE_MAP_IMPORTED_CONFIG_${_cfg})
+    set(CMAKE_MAP_IMPORTED_CONFIG_${_cfg} "${CMAKE_MAP_IMPORTED_CONFIG_${_cfg}};None" CACHE STRING "" FORCE)
+  endif()
+endforeach()
+
 find_package(Qt6 REQUIRED COMPONENTS Core Sql)
 find_package(Drogon REQUIRED)
-find_package(Protobuf CONFIG REQUIRED)
-find_package(c-ares CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(gRPC CONFIG REQUIRED)
 find_package(Boost REQUIRED)
+
+find_package(Protobuf CONFIG QUIET)
+if(NOT Protobuf_FOUND)
+  find_package(Protobuf REQUIRED)
+endif()
+
+if(TARGET protobuf::protoc)
+  set(COMMUNICATION_PROTOC $<TARGET_FILE:protobuf::protoc>)
+else()
+  find_program(COMMUNICATION_PROTOC NAMES protoc REQUIRED)
+endif()
+
+find_package(c-ares CONFIG QUIET)
+find_package(gRPC CONFIG QUIET)
+if(TARGET gRPC::grpc++)
+  set(COMMUNICATION_GRPC_LIB gRPC::grpc++)
+  set(COMMUNICATION_GRPC_PLUGIN $<TARGET_FILE:gRPC::grpc_cpp_plugin>)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++)
+  set(COMMUNICATION_GRPC_LIB PkgConfig::GRPC)
+  find_program(COMMUNICATION_GRPC_PLUGIN NAMES grpc_cpp_plugin REQUIRED)
+endif()
 
 include(FetchContent)
 
@@ -55,23 +83,23 @@ file(MAKE_DIRECTORY ${GENERATED_DIR})
 
 add_custom_command(
   OUTPUT ${GENERATED_SOURCES} ${GENERATED_HEADERS}
-  COMMAND protobuf::protoc
+  COMMAND ${COMMUNICATION_PROTOC}
     --proto_path=${CONTRACTS_DIR}
     --cpp_out=${GENERATED_DIR}
     --grpc_out=${GENERATED_DIR}
-    --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin>
+    --plugin=protoc-gen-grpc=${COMMUNICATION_GRPC_PLUGIN}
     ${GRPC_PROTO_FILES}
-  COMMAND protobuf::protoc
+  COMMAND ${COMMUNICATION_PROTOC}
     --proto_path=${CONTRACTS_DIR}
     --cpp_out=${GENERATED_DIR}
     ${CHAT_PROTO_FILE}
-  DEPENDS ${GRPC_PROTO_FILES} ${CHAT_PROTO_FILE} protobuf::protoc gRPC::grpc_cpp_plugin
+  DEPENDS ${GRPC_PROTO_FILES} ${CHAT_PROTO_FILE}
   COMMENT "Generating C++ stubs from the pinned contract"
   VERBATIM)
 
 add_library(communication_contracts STATIC ${GENERATED_SOURCES})
 target_include_directories(communication_contracts PUBLIC ${GENERATED_DIR})
-target_link_libraries(communication_contracts PUBLIC gRPC::grpc++ protobuf::libprotobuf)
+target_link_libraries(communication_contracts PUBLIC ${COMMUNICATION_GRPC_LIB} protobuf::libprotobuf)
 target_compile_options(communication_contracts PRIVATE -w)
 
 set(MQTT_CPP_TAG v13.2.3)

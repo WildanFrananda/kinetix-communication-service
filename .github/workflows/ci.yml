@@ -11,15 +11,25 @@ jobs:
     strategy:
       matrix:
         compiler:
-          - { cc: gcc-13, cxx: g++-13 }
-          - { cc: clang-18, cxx: clang++-18 }
+          - name: gcc-13
+            packages: gcc-13 g++-13
+            cc: gcc-13
+            cxx: g++-13
+            cxx_flags: ""
+            linker_flags: ""
+          - name: clang-18-libcxx
+            packages: clang-18 libc++-18-dev libc++abi-18-dev
+            cc: clang-18
+            cxx: clang++-18
+            cxx_flags: "-stdlib=libc++"
+            linker_flags: "-stdlib=libc++"
     steps:
       - uses: actions/checkout@v6
 
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.compiler.cc }} ${{ matrix.compiler.cxx }}
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.compiler.packages }}
 
       - name: Configure and test domain & application layers
         env:
@@ -28,6 +38,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="${{ matrix.compiler.cxx_flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.compiler.linker_flags }}" \
             -DCOMMUNICATION_BUILD_ADAPTERS=OFF \
             -DCOMMUNICATION_BUILD_TESTS=ON \
             -DCOMMUNICATION_WERROR=ON
@@ -62,7 +74,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git openssl \
             qt6-base-dev libqt6sql6-psql libgrpc++-dev libprotobuf-dev \
-            protobuf-compiler protobuf-compiler-grpc libboost-dev \
+            librange-v3-dev protobuf-compiler protobuf-compiler-grpc libboost-dev \
             libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev libbrotli-dev libc-ares-dev
 
       - name: Build and install Drogon

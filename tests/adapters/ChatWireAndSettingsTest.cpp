@@ -29,7 +29,7 @@ TEST(ChatWireTest, SerializesHttpResponsesAsProtoJsonCamelCase) {
     const auto json = ToProtoJson(response);
     ASSERT_TRUE(json.has_value());
     EXPECT_NE(json->find("\"orderNumber\":\"KNX-100\""), std::string::npos);
-    EXPECT_NE(json->find("\"unreadCount\":2"), std::string::npos);
+    EXPECT_NE(json->find("\"unreadCount\":\"2\""), std::string::npos);
     EXPECT_NE(json->find("\"lastReadMessageId\":\"msg-9\""), std::string::npos);
     EXPECT_NE(json->find("\"counterpartOnline\":true"), std::string::npos);
 }

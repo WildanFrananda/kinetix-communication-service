@@ -4,7 +4,7 @@
 # gRPC, Protobuf, Boost, OpenSSL 3, and JsonCpp from apt. Drogon is built from a pinned tag in the
 # builder stage; TinyORM and mqtt_cpp are fetched at pinned commits by CMake.
 
-FROM ubuntu:24.04 AS build
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG DROGON_TAG=v1.9.11
@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
         libgrpc++-dev \
         libjsoncpp-dev \
         libprotobuf-dev \
+        librange-v3-dev \
         libssl-dev \
         ninja-build \
         pkg-config \
@@ -65,7 +66,7 @@ RUN cmake -S . -B build-docker -G Ninja \
         -DCOMMUNICATION_WERROR=ON \
     && cmake --build build-docker --parallel
 
-FROM ubuntu:24.04 AS final
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS final
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -93,8 +94,6 @@ WORKDIR /app
 
 COPY --from=build /src/build-docker/src/adapters/kinetix-communication-service /usr/local/bin/kinetix-communication-service
 COPY --from=build /src/build-docker/_deps/tinyorm-build/libTinyOrm.so* /usr/local/lib/
-COPY --from=build /usr/local/lib/libdrogon.so* /usr/local/lib/
-COPY --from=build /usr/local/lib/libtrantor.so* /usr/local/lib/
 COPY --from=build --chown=10001:10001 /src/migrations /app/migrations
 
 RUN ldconfig

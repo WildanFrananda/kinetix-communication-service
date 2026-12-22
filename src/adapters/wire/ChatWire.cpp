@@ -3,13 +3,22 @@
 #include <chrono>
 #include <cstdint>
 
-#include <google/protobuf/json/json.h>
+#include <google/protobuf/util/json_util.h>
 
 namespace communication::adapters::wire {
 namespace {
 
 [[nodiscard]] std::int64_t Millis(std::chrono::system_clock::time_point at) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
+}
+
+template <typename Options>
+void EnableAlwaysPrintDefaults(Options& options) {
+    if constexpr (requires { options.always_print_fields_with_no_presence; }) {
+        options.always_print_fields_with_no_presence = true;
+    } else {
+        options.always_print_primitive_fields = true;
+    }
 }
 
 }  // namespace
@@ -79,12 +88,11 @@ std::string SerializeBinary(const google::protobuf::Message& message) {
 std::expected<std::string, domain::CommunicationError> ToProtoJson(
     const google::protobuf::Message& message
 ) {
-    google::protobuf::json::PrintOptions options;
-    options.always_print_fields_with_no_presence = true;
-    options.unquote_int64_if_possible = true;
+    google::protobuf::util::JsonPrintOptions options;
+    EnableAlwaysPrintDefaults(options);
 
     std::string out;
-    const auto status = google::protobuf::json::MessageToJsonString(message, &out, options);
+    const auto status = google::protobuf::util::MessageToJsonString(message, &out, options);
     if (!status.ok()) {
         return std::unexpected(domain::CommunicationError::kCorruptRecord);
     }
@@ -97,11 +105,12 @@ ParseOpenConversationJson(std::string_view json) {
         return std::unexpected(domain::CommunicationError::kMalformedInput);
     }
 
-    google::protobuf::json::ParseOptions options;
+    google::protobuf::util::JsonParseOptions options;
     options.ignore_unknown_fields = false;
 
     ::communication::v1::OpenConversationRequest request;
-    const auto status = google::protobuf::json::JsonStringToMessage(json, &request, options);
+    const std::string owned(json);
+    const auto status = google::protobuf::util::JsonStringToMessage(owned, &request, options);
     if (!status.ok()) {
         return std::unexpected(domain::CommunicationError::kMalformedInput);
     }

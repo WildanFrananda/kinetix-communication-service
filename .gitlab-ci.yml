@@ -5,7 +5,7 @@ domain-unit-tests:
   stage: test
   image: ubuntu:24.04
   script:
-    - apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++-13
-    - CXX=g++-13 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOMMUNICATION_BUILD_ADAPTERS=OFF -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake ninja-build gcc-13 g++-13
+    - CC=gcc-13 CXX=g++-13 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOMMUNICATION_BUILD_ADAPTERS=OFF -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
     - cmake --build build --parallel
     - ctest --test-dir build --output-on-failure
