@@ -1,11 +1,122 @@
+# Kinetix communication CI — GitLab.
+#
+# PAIRED FILE: .github/workflows/ci.yml
+# Both assert the same invariants (hygiene, gcc-13 + clang-18 domain unit tests, full adapter
+# build with -Werror, idempotent PostgreSQL 16 migrations, and real PostgreSQL 16 + Valkey 8
+# persistence/cache integration tests) plus shared secret-scan and build-image gates.
+
+include:
+  - project: 'WildanFrananda/kinetix-infrastructure'
+    ref: main
+    file: '/ci/service-ci.yml'
+
 stages:
+  - verify
+  - build
   - test
 
-domain-unit-tests:
+variables:
+  DROGON_TAG: "v1.9.11"
+
+secret-scan:
+  extends: .secret-scan
+
+build-image:
+  extends: .build-image
+
+hygiene:
+  stage: verify
+  image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends git
+    - sh bin/check-hygiene
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+domain-unit-gcc:
   stage: test
-  image: ubuntu:24.04
+  image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
   script:
     - apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake ninja-build gcc-13 g++-13
     - CC=gcc-13 CXX=g++-13 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOMMUNICATION_BUILD_ADAPTERS=OFF -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
     - cmake --build build --parallel
-    - ctest --test-dir build --output-on-failure
+    - ./build/tests/communication_unit_tests --gtest_output=xml:unit-gcc.xml
+    - grep -qE 'tests="[1-9][0-9]+"' unit-gcc.xml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+domain-unit-clang:
+  stage: test
+  image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake ninja-build clang-18 libc++-18-dev libc++abi-18-dev
+    - CC=clang-18 CXX=clang++-18 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-stdlib=libc++" -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" -DCOMMUNICATION_BUILD_ADAPTERS=OFF -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
+    - cmake --build build --parallel
+    - ./build/tests/communication_unit_tests --gtest_output=xml:unit-clang.xml
+    - grep -qE 'tests="[1-9][0-9]+"' unit-clang.xml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+adapters-and-integration:
+  stage: test
+  image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+  timeout: 25 minutes
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+    - name: valkey/valkey:8-alpine
+      alias: valkey
+  variables:
+    POSTGRES_USER: ci
+    POSTGRES_PASSWORD: ci-ephemeral-not-a-deployed-credential
+    POSTGRES_DB: kinetix_communication_test
+    POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    COMMUNICATION_DATABASE_URL: postgres://ci:ci-ephemeral-not-a-deployed-credential@postgres:5432/kinetix_communication_test?sslmode=disable
+    COMMUNICATION_TEST_DATABASE_URL: postgres://ci:ci-ephemeral-not-a-deployed-credential@postgres:5432/kinetix_communication_test?sslmode=disable
+    COMMUNICATION_TEST_REDIS_URL: redis://valkey:6379/0
+  script:
+    - |
+      apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake ninja-build pkg-config git openssl \
+        postgresql-client qt6-base-dev libqt6sql6-psql libgrpc++-dev libprotobuf-dev \
+        librange-v3-dev protobuf-compiler protobuf-compiler-grpc libboost-dev \
+        libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev libbrotli-dev libc-ares-dev
+    - |
+      git clone --depth 1 --branch "$DROGON_TAG" --recurse-submodules \
+        https://github.com/drogonframework/drogon.git /tmp/drogon
+      cmake -S /tmp/drogon -B /tmp/drogon-build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/tmp/drogon-install \
+        -DBUILD_EXAMPLES=OFF -DBUILD_ORM=OFF -DBUILD_CTL=OFF \
+        -DBUILD_TESTING=OFF -DBUILD_REDIS=OFF -DBUILD_SQLITE=OFF \
+        -DBUILD_POSTGRESQL=OFF -DBUILD_MYSQL=OFF
+      cmake --build /tmp/drogon-build --parallel
+      cmake --install /tmp/drogon-build
+    - sh bin/sync-contracts
+    - |
+      cmake -S . -B build-ci -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/tmp/drogon-install \
+        -DCOMMUNICATION_BUILD_ADAPTERS=ON \
+        -DCOMMUNICATION_BUILD_TESTS=ON \
+        -DCOMMUNICATION_WERROR=ON
+      cmake --build build-ci --parallel
+    - ./build-ci/tests/communication_unit_tests --gtest_output=xml:unit.xml
+    - ./build-ci/tests/communication_adapter_tests --gtest_output=xml:adapters.xml
+    - |
+      COMMUNICATION_MIGRATIONS_DIR="$CI_PROJECT_DIR/migrations" \
+        ./build-ci/src/adapters/kinetix-communication-service --migrate 2>&1 | tee mig1.log
+      grep -qE 'applied [1-9][0-9]* database migration\(s\)' mig1.log
+      COMMUNICATION_MIGRATIONS_DIR="$CI_PROJECT_DIR/migrations" \
+        ./build-ci/src/adapters/kinetix-communication-service --migrate 2>&1 | tee mig2.log
+      grep -q 'applied 0 database migration(s)' mig2.log
+    - |
+      COMMUNICATION_TEST_MIGRATIONS_DIR="$CI_PROJECT_DIR/migrations" \
+        ./build-ci/tests/communication_persistence_integration_tests --gtest_output=xml:persistence.xml
+      grep -qE 'tests="[1-9][0-9]*"' persistence.xml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

@@ -4,6 +4,7 @@
 #include <optional>
 #include <utility>
 
+#include <boost/asio/connect.hpp>
 #include <boost/asio/post.hpp>
 #include <trantor/utils/Logger.h>
 
@@ -22,6 +23,16 @@ namespace {
     return {};
 }
 
+[[nodiscard]] ::MQTT_NS::v5::properties ConsumerConnectProperties() {
+    ::MQTT_NS::v5::properties props;
+    props.push_back(
+        ::MQTT_NS::v5::property::session_expiry_interval(
+            MqttOutboxConsumer::kSessionExpiryIntervalSec
+        )
+    );
+    return props;
+}
+
 }  // namespace
 
 MqttOutboxConsumer::MqttOutboxConsumer(
@@ -34,8 +45,11 @@ MqttOutboxConsumer::MqttOutboxConsumer(
     workers_(std::move(workers)),
     metrics_(std::move(metrics)),
     keep_running_(boost::asio::make_work_guard(io_)),
+    resolver_(io_),
     reconnect_timer_(io_),
-    client_(::MQTT_NS::make_tls_sync_client(
+    connect_deadline_(io_),
+    recovery_timer_(io_),
+    client_(::MQTT_NS::make_tls_client(
         io_,
         settings_.host,
         settings_.port,
@@ -57,8 +71,123 @@ void MqttOutboxConsumer::SubscribeAll() {
     client_->subscribe(SharedDisconnectedFilter(), ::MQTT_NS::qos::at_most_once);
 }
 
+void MqttOutboxConsumer::AbortPendingConnect() {
+    connect_deadline_.cancel();
+    resolver_.cancel();
+    if (pending_socket_) {
+        boost::system::error_code ignored;
+        pending_socket_->lowest_layer().close(ignored);
+        pending_socket_.reset();
+    }
+    connecting_ = false;
+}
+
+void MqttOutboxConsumer::StartAsyncConnect() {
+    if (stopping_.load(std::memory_order_acquire) || connecting_ ||
+        connected_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    connecting_ = true;
+    const std::uint64_t attempt = ++connect_attempt_;
+
+    connect_deadline_.expires_after(kConnectTimeout);
+    connect_deadline_.async_wait([this, attempt](const boost::system::error_code& ec) {
+        if (ec || stopping_.load(std::memory_order_acquire) || !connecting_ ||
+            connect_attempt_ != attempt) {
+            return;
+        }
+        LOG_WARN << "mqtt consumer connect timed out after " << kConnectTimeout.count() << "s";
+        AbortPendingConnect();
+        try {
+            client_->force_disconnect();
+        } catch (...) {
+        }
+        ScheduleReconnect();
+    });
+
+    resolver_.async_resolve(
+        settings_.host,
+        std::to_string(settings_.port),
+        [this, attempt](
+            const boost::system::error_code& ec,
+            boost::asio::ip::tcp::resolver::results_type endpoints
+        ) {
+            if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                connect_attempt_ != attempt) {
+                return;
+            }
+            if (ec) {
+                LOG_WARN << "mqtt consumer resolve failed: " << ec.message();
+                AbortPendingConnect();
+                ScheduleReconnect();
+                return;
+            }
+
+            pending_socket_ = std::make_shared<Socket>(io_, client_->get_ssl_context());
+            boost::asio::async_connect(
+                pending_socket_->lowest_layer(),
+                endpoints,
+                [this, attempt](
+                    const boost::system::error_code& connect_ec,
+                    const boost::asio::ip::tcp::endpoint&
+                ) {
+                    if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                        connect_attempt_ != attempt || !pending_socket_) {
+                        return;
+                    }
+                    if (connect_ec) {
+                        LOG_WARN << "mqtt consumer tcp connect failed: " << connect_ec.message();
+                        AbortPendingConnect();
+                        ScheduleReconnect();
+                        return;
+                    }
+
+                    ApplyTlsSniIfHostname(pending_socket_->socket().native_handle(), settings_.host);
+                    pending_socket_->async_handshake(
+                        boost::asio::ssl::stream_base::client,
+                        [this, attempt](const boost::system::error_code& hs_ec) {
+                            if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                                connect_attempt_ != attempt || !pending_socket_) {
+                                return;
+                            }
+                            if (hs_ec) {
+                                LOG_WARN << "mqtt consumer tls handshake failed: "
+                                         << hs_ec.message();
+                                AbortPendingConnect();
+                                ScheduleReconnect();
+                                return;
+                            }
+
+                            auto sock = std::move(pending_socket_);
+                            client_->async_connect(
+                                std::move(sock),
+                                ConsumerConnectProperties(),
+                                [this, attempt](::MQTT_NS::error_code mqtt_ec) {
+                                    if (stopping_.load(std::memory_order_acquire) ||
+                                        connect_attempt_ != attempt) {
+                                        return;
+                                    }
+                                    if (mqtt_ec) {
+                                        LOG_WARN << "mqtt consumer connect failed: "
+                                                 << mqtt_ec.message();
+                                        AbortPendingConnect();
+                                        ScheduleReconnect();
+                                    }
+                                },
+                                true
+                            );
+                        }
+                    );
+                }
+            );
+        }
+    );
+}
+
 void MqttOutboxConsumer::ScheduleReconnect() {
-    if (stopping_.load(std::memory_order_acquire)) {
+    if (stopping_.load(std::memory_order_acquire) || connecting_ ||
+        connected_.load(std::memory_order_acquire)) {
         return;
     }
     reconnect_timer_.expires_after(std::chrono::seconds(2));
@@ -66,17 +195,43 @@ void MqttOutboxConsumer::ScheduleReconnect() {
         if (ec || stopping_.load(std::memory_order_acquire)) {
             return;
         }
-        try {
-            client_->connect();
-        } catch (const std::exception& e) {
-            LOG_WARN << "mqtt consumer reconnect failed: " << e.what();
-            ScheduleReconnect();
+        StartAsyncConnect();
+    });
+}
+
+void MqttOutboxConsumer::ScheduleRecoveryReconnect(std::uint64_t expected_generation) {
+    if (stopping_.load(std::memory_order_acquire) || recovery_scheduled_ ||
+        !connected_.load(std::memory_order_acquire) ||
+        connection_generation_.load(std::memory_order_acquire) != expected_generation) {
+        return;
+    }
+
+    recovery_scheduled_ = true;
+    recovery_timer_.expires_after(kRecoveryDelay);
+    recovery_timer_.async_wait([this, expected_generation](const boost::system::error_code& ec) {
+        recovery_scheduled_ = false;
+        if (ec || stopping_.load(std::memory_order_acquire) ||
+            !connected_.load(std::memory_order_acquire) ||
+            connection_generation_.load(std::memory_order_acquire) != expected_generation) {
+            return;
         }
+        LOG_WARN << "reconnecting mqtt consumer under retained session to trigger redelivery of "
+                    "unacknowledged QoS 1 commands";
+        connection_generation_.fetch_add(1, std::memory_order_acq_rel);
+        connected_.store(false, std::memory_order_release);
+        if (metrics_) {
+            metrics_->SetMqttConsumerUp(false);
+        }
+        try {
+            client_->force_disconnect();
+        } catch (...) {
+        }
+        ScheduleReconnect();
     });
 }
 
 bool MqttOutboxConsumer::Start() {
-    if (!ConfigureMutualTls(client_->get_ssl_context(), settings_.pki_directory)) {
+    if (!ConfigureMutualTls(client_->get_ssl_context(), settings_.pki_directory, settings_.host)) {
         return false;
     }
 
@@ -87,15 +242,22 @@ bool MqttOutboxConsumer::Start() {
 
     client_->set_v5_connack_handler(
         [this](bool session_present, ::MQTT_NS::v5::connect_reason_code code, ::MQTT_NS::v5::properties) {
+            connect_deadline_.cancel();
+            recovery_timer_.cancel();
+            recovery_scheduled_ = false;
+            connecting_ = false;
             if (code != ::MQTT_NS::v5::connect_reason_code::success) {
+                connection_generation_.fetch_add(1, std::memory_order_acq_rel);
                 connected_.store(false, std::memory_order_release);
                 if (metrics_) {
                     metrics_->SetMqttConsumerUp(false);
                 }
                 LOG_ERROR << "mqtt consumer refused: "
                           << ::MQTT_NS::v5::connect_reason_code_to_str(code);
+                ScheduleReconnect();
                 return false;
             }
+            connection_generation_.fetch_add(1, std::memory_order_acq_rel);
             connected_.store(true, std::memory_order_release);
             if (metrics_) {
                 metrics_->SetMqttConsumerUp(true);
@@ -109,6 +271,11 @@ bool MqttOutboxConsumer::Start() {
     );
 
     client_->set_close_handler([this] {
+        connect_deadline_.cancel();
+        recovery_timer_.cancel();
+        recovery_scheduled_ = false;
+        connecting_ = false;
+        connection_generation_.fetch_add(1, std::memory_order_acq_rel);
         connected_.store(false, std::memory_order_release);
         if (metrics_) {
             metrics_->SetMqttConsumerUp(false);
@@ -118,6 +285,11 @@ bool MqttOutboxConsumer::Start() {
     });
 
     client_->set_error_handler([this](const ::MQTT_NS::error_code& error) {
+        connect_deadline_.cancel();
+        recovery_timer_.cancel();
+        recovery_scheduled_ = false;
+        connecting_ = false;
+        connection_generation_.fetch_add(1, std::memory_order_acq_rel);
         connected_.store(false, std::memory_order_release);
         if (metrics_) {
             metrics_->SetMqttConsumerUp(false);
@@ -140,10 +312,13 @@ bool MqttOutboxConsumer::Start() {
             const bool is_dup = pubopts.get_dup() == ::MQTT_NS::dup::yes;
             const std::optional<PacketId> pid =
                 packet_id ? std::optional<PacketId>(*packet_id) : std::nullopt;
+            const std::uint64_t generation =
+                connection_generation_.load(std::memory_order_acquire);
 
             const bool submitted = workers_->Submit(
                 [this,
                  pid,
+                 generation,
                  is_dup,
                  topic = std::move(topic),
                  payload = std::move(payload),
@@ -152,8 +327,10 @@ bool MqttOutboxConsumer::Start() {
 
                     boost::asio::post(
                         io_,
-                        [this, pid, decision = std::move(decision)]() mutable {
-                            if (!connected_.load(std::memory_order_acquire)) {
+                        [this, pid, generation, decision = std::move(decision)]() mutable {
+                            if (!connected_.load(std::memory_order_acquire) ||
+                                connection_generation_.load(std::memory_order_acquire) !=
+                                    generation) {
                                 return;
                             }
                             if (decision.reply.has_value()) {
@@ -179,12 +356,19 @@ bool MqttOutboxConsumer::Start() {
                                              << e.what();
                                 }
                             }
-                            if (decision.send_puback && pid.has_value()) {
-                                try {
-                                    client_->puback(*pid, ::MQTT_NS::v5::puback_reason_code::success);
-                                } catch (const std::exception& e) {
-                                    LOG_WARN << "failed to send manual PUBACK: " << e.what();
+                            if (decision.send_puback) {
+                                if (pid.has_value()) {
+                                    try {
+                                        client_->puback(
+                                            *pid,
+                                            ::MQTT_NS::v5::puback_reason_code::success
+                                        );
+                                    } catch (const std::exception& e) {
+                                        LOG_WARN << "failed to send manual PUBACK: " << e.what();
+                                    }
                                 }
+                            } else if (pid.has_value()) {
+                                ScheduleRecoveryReconnect(generation);
                             }
                         }
                     );
@@ -195,21 +379,17 @@ bool MqttOutboxConsumer::Start() {
                 if (metrics_) {
                     metrics_->IncWorkerRejected();
                 }
-                LOG_WARN << "worker pool saturated; withholding PUBACK for broker redelivery";
+                LOG_WARN << "worker pool saturated; scheduling retained-session recovery reconnect";
+                if (pid.has_value()) {
+                    ScheduleRecoveryReconnect(generation);
+                }
             }
 
             return true;
         }
     );
 
-    try {
-        client_->connect();
-    } catch (const std::exception& e) {
-        LOG_ERROR << "could not reach mqtt broker for consumer at " << settings_.host << ':'
-                  << settings_.port << ": " << e.what();
-        return false;
-    }
-
+    boost::asio::post(io_, [this] { StartAsyncConnect(); });
     network_ = std::thread([this] { io_.run(); });
     return true;
 }
@@ -222,10 +402,15 @@ void MqttOutboxConsumer::Stop() {
 
     boost::asio::post(io_, [this] {
         reconnect_timer_.cancel();
+        recovery_timer_.cancel();
+        recovery_scheduled_ = false;
+        AbortPendingConnect();
+        connection_generation_.fetch_add(1, std::memory_order_acq_rel);
         try {
             if (connected_.load(std::memory_order_acquire)) {
                 client_->disconnect();
             }
+            client_->force_disconnect();
         } catch (const std::exception& e) {
             LOG_WARN << "mqtt consumer disconnect was not clean: " << e.what();
         }

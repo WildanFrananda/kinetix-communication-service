@@ -41,6 +41,8 @@ if [ -d "$DEST/.git" ]; then
     exit 0
   fi
   rm -rf "$DEST"
+elif [ -e "$DEST" ]; then
+  rm -rf "$DEST"
 fi
 
 git clone --depth 1 --branch "$TAG" --quiet "$REPO" "$DEST"

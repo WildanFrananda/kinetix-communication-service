@@ -103,6 +103,6 @@ USER 10001:10001
 EXPOSE 8087
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8087/health/ready > /dev/null || exit 1
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${COMMUNICATION_HTTP_PORT:-8087}/health/ready" > /dev/null' || exit 1
 
 ENTRYPOINT ["kinetix-communication-service"]

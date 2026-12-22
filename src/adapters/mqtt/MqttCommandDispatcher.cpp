@@ -24,12 +24,20 @@ using domain::CommunicationError;
     return std::string(domain::Describe(error));
 }
 
+[[nodiscard]] std::string BoundCorrelation(std::string_view correlation) {
+    if (correlation.size() <= MqttCommandDispatcher::kMaxCorrelationDataBytes) {
+        return std::string(correlation);
+    }
+    return std::string(correlation.substr(0, MqttCommandDispatcher::kMaxCorrelationDataBytes));
+}
+
 [[nodiscard]] ReplyEnvelope MakeSendRefusal(
     std::string_view prefix,
     const domain::PrincipalId& sender,
     std::string correlation,
     CommunicationError error
 ) {
+    correlation = BoundCorrelation(correlation);
     ::communication::v1::CommandReply envelope;
     envelope.set_correlation_id(correlation);
     auto* reply = envelope.mutable_send_message();
@@ -48,6 +56,7 @@ using domain::CommunicationError;
     std::string correlation,
     CommunicationError error
 ) {
+    correlation = BoundCorrelation(correlation);
     ::communication::v1::CommandReply envelope;
     envelope.set_correlation_id(correlation);
     auto* reply = envelope.mutable_mark_read();
@@ -132,7 +141,8 @@ DispatchDecision MqttCommandDispatcher::HandleOutbox(
         return DispatchDecision{.send_puback = true, .reply = std::nullopt};
     }
 
-    if (payload.empty() || payload.size() > kMaxOutboxPayloadBytes) {
+    if (correlation_data.size() > kMaxCorrelationDataBytes ||
+        payload.empty() || payload.size() > kMaxOutboxPayloadBytes) {
         if (metrics_) {
             metrics_->IncOutboxRefused();
         }
@@ -141,7 +151,7 @@ DispatchDecision MqttCommandDispatcher::HandleOutbox(
             .reply = MakeSendRefusal(
                 topic_prefix_,
                 *sender_id,
-                std::string(correlation_data),
+                BoundCorrelation(correlation_data),
                 CommunicationError::kMalformedInput
             ),
         };
@@ -163,8 +173,9 @@ DispatchDecision MqttCommandDispatcher::HandleOutbox(
         };
     }
 
-    const std::string correlation =
-        correlation_data.empty() ? command.client_msg_id() : std::string(correlation_data);
+    const std::string correlation = BoundCorrelation(
+        correlation_data.empty() ? std::string_view(command.client_msg_id()) : correlation_data
+    );
 
     const auto sent = send_message_->Execute(
         sender_id->Value(),
@@ -212,12 +223,25 @@ DispatchDecision MqttCommandDispatcher::HandleOutbox(
     reply->set_duplicate(sent->duplicate);
     reply->set_delivered_live(sent->broadcast);
 
+    std::string encoded_reply = wire::SerializeBinary(envelope);
+    if (encoded_reply.size() > kMaxReplyPayloadBytes) {
+        return DispatchDecision{
+            .send_puback = true,
+            .reply = MakeSendRefusal(
+                topic_prefix_,
+                *sender_id,
+                correlation,
+                CommunicationError::kMalformedInput
+            ),
+        };
+    }
+
     return DispatchDecision{
         .send_puback = true,
         .reply = ReplyEnvelope{
             .topic = RepliesTopic(topic_prefix_, *sender_id),
             .correlation_data = correlation,
-            .payload = wire::SerializeBinary(envelope),
+            .payload = std::move(encoded_reply),
         },
     };
 }
@@ -240,7 +264,8 @@ DispatchDecision MqttCommandDispatcher::HandleRead(
         return DispatchDecision{.send_puback = true, .reply = std::nullopt};
     }
 
-    if (payload.empty() || payload.size() > kMaxReadPayloadBytes) {
+    if (correlation_data.size() > kMaxCorrelationDataBytes ||
+        payload.empty() || payload.size() > kMaxReadPayloadBytes) {
         if (metrics_) {
             metrics_->IncReadRefused();
         }
@@ -249,7 +274,7 @@ DispatchDecision MqttCommandDispatcher::HandleRead(
             .reply = MakeReadRefusal(
                 topic_prefix_,
                 *reader_id,
-                std::string(correlation_data),
+                BoundCorrelation(correlation_data),
                 CommunicationError::kMalformedInput
             ),
         };
@@ -271,8 +296,9 @@ DispatchDecision MqttCommandDispatcher::HandleRead(
         };
     }
 
-    const std::string correlation =
-        correlation_data.empty() ? command.client_req_id() : std::string(correlation_data);
+    const std::string correlation = BoundCorrelation(
+        correlation_data.empty() ? std::string_view(command.client_req_id()) : correlation_data
+    );
 
     const auto marked = mark_read_->Execute(
         reader_id->Value(),
@@ -319,12 +345,25 @@ DispatchDecision MqttCommandDispatcher::HandleRead(
     reply->set_unread_count(marked->unread_count);
     reply->set_advanced(marked->advanced);
 
+    std::string encoded_reply = wire::SerializeBinary(envelope);
+    if (encoded_reply.size() > kMaxReplyPayloadBytes) {
+        return DispatchDecision{
+            .send_puback = true,
+            .reply = MakeReadRefusal(
+                topic_prefix_,
+                *reader_id,
+                correlation,
+                CommunicationError::kMalformedInput
+            ),
+        };
+    }
+
     return DispatchDecision{
         .send_puback = true,
         .reply = ReplyEnvelope{
             .topic = RepliesTopic(topic_prefix_, *reader_id),
             .correlation_data = correlation,
-            .payload = wire::SerializeBinary(envelope),
+            .payload = std::move(encoded_reply),
         },
     };
 }

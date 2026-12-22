@@ -1,12 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 #include <openssl/evp.h>
@@ -48,6 +52,7 @@ class JwksPrincipalAuthenticator final : public ports::IPrincipalAuthenticator {
     ) override;
 
     [[nodiscard]] bool WarmUp();
+    void StartBackgroundRefresh();
     [[nodiscard]] bool IsReady() const noexcept;
 
   private:
@@ -76,8 +81,15 @@ class JwksPrincipalAuthenticator final : public ports::IPrincipalAuthenticator {
     mutable std::shared_mutex mutex_;
     KeyMap keys_;
     bool loaded_once_{false};
+    bool last_refresh_failed_{false};
     std::chrono::system_clock::time_point last_refresh_{};
     std::chrono::system_clock::time_point last_forced_attempt_{};
+    std::chrono::system_clock::time_point next_retry_after_{};
+
+    std::atomic<bool> stopping_{false};
+    std::mutex bg_mutex_;
+    std::condition_variable bg_cv_;
+    std::thread background_refresh_;
 };
 
 }  // namespace communication::adapters::auth

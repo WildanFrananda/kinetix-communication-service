@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
+#include <future>
 
 #include "communication/v1/chat.pb.h"
 
 #include "adapters/cache/RedisPresenceAndUnreadStore.hpp"
+#include "adapters/http/RequestWorkers.hpp"
 #include "adapters/observability/Metrics.hpp"
 #include "adapters/wire/ChatWire.hpp"
 #include "support/Sample.hpp"
@@ -82,6 +84,24 @@ TEST(MetricsTest, RendersPrometheusCountersAndGauges) {
     EXPECT_NE(output.find("communication_outbox_messages_total{outcome=\"redelivered\"} 1"), std::string::npos);
     EXPECT_NE(output.find("communication_read_commands_total{outcome=\"accepted\"} 1"), std::string::npos);
     EXPECT_NE(output.find("communication_mqtt_connected{role=\"consumer\"} 1"), std::string::npos);
+}
+
+TEST(RequestWorkersTest, RejectsSubmissionsWhenQueueCapacityIsExhausted) {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+    http::RequestWorkers workers(1, 1);
+
+    ASSERT_TRUE(workers.Submit([&started, release_fut] {
+        started.set_value();
+        release_fut.wait();
+    }));
+    started.get_future().wait();
+
+    ASSERT_TRUE(workers.Submit([] {}));
+    EXPECT_FALSE(workers.Submit([] {}));
+
+    release.set_value();
 }
 
 }  // namespace

@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include <boost/asio/connect.hpp>
 #include <boost/asio/post.hpp>
 #include <trantor/utils/Logger.h>
 
@@ -21,8 +22,10 @@ MqttMessageBroadcaster::MqttMessageBroadcaster(
 ) : settings_(std::move(settings)),
     metrics_(std::move(metrics)),
     keep_running_(boost::asio::make_work_guard(io_)),
+    resolver_(io_),
     reconnect_timer_(io_),
-    client_(::MQTT_NS::make_tls_sync_client(
+    connect_deadline_(io_),
+    client_(::MQTT_NS::make_tls_client(
         io_,
         settings_.host,
         settings_.port,
@@ -44,8 +47,123 @@ void MqttMessageBroadcaster::FailPendingLocked() {
     awaiting_.clear();
 }
 
+void MqttMessageBroadcaster::AbortPendingConnect() {
+    connect_deadline_.cancel();
+    resolver_.cancel();
+    if (pending_socket_) {
+        boost::system::error_code ignored;
+        pending_socket_->lowest_layer().close(ignored);
+        pending_socket_.reset();
+    }
+    connecting_ = false;
+}
+
+void MqttMessageBroadcaster::StartAsyncConnect() {
+    if (stopping_.load(std::memory_order_acquire) || connecting_ ||
+        connected_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    connecting_ = true;
+    const std::uint64_t attempt = ++connect_attempt_;
+
+    connect_deadline_.expires_after(kConnectTimeout);
+    connect_deadline_.async_wait([this, attempt](const boost::system::error_code& ec) {
+        if (ec || stopping_.load(std::memory_order_acquire) || !connecting_ ||
+            connect_attempt_ != attempt) {
+            return;
+        }
+        LOG_WARN << "mqtt broadcaster connect timed out after " << kConnectTimeout.count() << "s";
+        AbortPendingConnect();
+        try {
+            client_->force_disconnect();
+        } catch (...) {
+        }
+        ScheduleReconnect();
+    });
+
+    resolver_.async_resolve(
+        settings_.host,
+        std::to_string(settings_.port),
+        [this, attempt](
+            const boost::system::error_code& ec,
+            boost::asio::ip::tcp::resolver::results_type endpoints
+        ) {
+            if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                connect_attempt_ != attempt) {
+                return;
+            }
+            if (ec) {
+                LOG_WARN << "mqtt broadcaster resolve failed: " << ec.message();
+                AbortPendingConnect();
+                ScheduleReconnect();
+                return;
+            }
+
+            pending_socket_ = std::make_shared<Socket>(io_, client_->get_ssl_context());
+            boost::asio::async_connect(
+                pending_socket_->lowest_layer(),
+                endpoints,
+                [this, attempt](
+                    const boost::system::error_code& connect_ec,
+                    const boost::asio::ip::tcp::endpoint&
+                ) {
+                    if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                        connect_attempt_ != attempt || !pending_socket_) {
+                        return;
+                    }
+                    if (connect_ec) {
+                        LOG_WARN << "mqtt broadcaster tcp connect failed: " << connect_ec.message();
+                        AbortPendingConnect();
+                        ScheduleReconnect();
+                        return;
+                    }
+
+                    ApplyTlsSniIfHostname(pending_socket_->socket().native_handle(), settings_.host);
+                    pending_socket_->async_handshake(
+                        boost::asio::ssl::stream_base::client,
+                        [this, attempt](const boost::system::error_code& hs_ec) {
+                            if (stopping_.load(std::memory_order_acquire) || !connecting_ ||
+                                connect_attempt_ != attempt || !pending_socket_) {
+                                return;
+                            }
+                            if (hs_ec) {
+                                LOG_WARN << "mqtt broadcaster tls handshake failed: "
+                                         << hs_ec.message();
+                                AbortPendingConnect();
+                                ScheduleReconnect();
+                                return;
+                            }
+
+                            auto sock = std::move(pending_socket_);
+                            client_->async_connect(
+                                std::move(sock),
+                                ::MQTT_NS::v5::properties{},
+                                [this, attempt](::MQTT_NS::error_code mqtt_ec) {
+                                    if (stopping_.load(std::memory_order_acquire) ||
+                                        connect_attempt_ != attempt) {
+                                        return;
+                                    }
+                                    if (mqtt_ec) {
+                                        LOG_WARN << "mqtt broadcaster connect failed: "
+                                                 << mqtt_ec.message();
+                                        AbortPendingConnect();
+                                        ScheduleReconnect();
+                                    }
+                                },
+                                true
+                            );
+                        }
+                    );
+                }
+            );
+        }
+    );
+}
+
 void MqttMessageBroadcaster::ScheduleReconnect() {
-    if (stopping_.load(std::memory_order_acquire)) {
+    if (stopping_.load(std::memory_order_acquire) || connecting_ ||
+        connected_.load(std::memory_order_acquire)) {
         return;
     }
     reconnect_timer_.expires_after(std::chrono::seconds(2));
@@ -53,17 +171,12 @@ void MqttMessageBroadcaster::ScheduleReconnect() {
         if (ec || stopping_.load(std::memory_order_acquire)) {
             return;
         }
-        try {
-            client_->connect();
-        } catch (const std::exception& e) {
-            LOG_WARN << "mqtt broadcaster reconnect failed: " << e.what();
-            ScheduleReconnect();
-        }
+        StartAsyncConnect();
     });
 }
 
 bool MqttMessageBroadcaster::Start() {
-    if (!ConfigureMutualTls(client_->get_ssl_context(), settings_.pki_directory)) {
+    if (!ConfigureMutualTls(client_->get_ssl_context(), settings_.pki_directory, settings_.host)) {
         return false;
     }
 
@@ -73,6 +186,8 @@ bool MqttMessageBroadcaster::Start() {
 
     client_->set_v5_connack_handler(
         [this](bool session_present, ::MQTT_NS::v5::connect_reason_code code, ::MQTT_NS::v5::properties) {
+            connect_deadline_.cancel();
+            connecting_ = false;
             if (code != ::MQTT_NS::v5::connect_reason_code::success) {
                 connected_.store(false, std::memory_order_release);
                 if (metrics_) {
@@ -80,6 +195,7 @@ bool MqttMessageBroadcaster::Start() {
                 }
                 LOG_ERROR << "mqtt broadcaster refused: "
                           << ::MQTT_NS::v5::connect_reason_code_to_str(code);
+                ScheduleReconnect();
                 return false;
             }
             connected_.store(true, std::memory_order_release);
@@ -93,6 +209,8 @@ bool MqttMessageBroadcaster::Start() {
     );
 
     client_->set_close_handler([this] {
+        connect_deadline_.cancel();
+        connecting_ = false;
         connected_.store(false, std::memory_order_release);
         if (metrics_) {
             metrics_->SetMqttBroadcasterUp(false);
@@ -103,6 +221,8 @@ bool MqttMessageBroadcaster::Start() {
     });
 
     client_->set_error_handler([this](const ::MQTT_NS::error_code& error) {
+        connect_deadline_.cancel();
+        connecting_ = false;
         connected_.store(false, std::memory_order_release);
         if (metrics_) {
             metrics_->SetMqttBroadcasterUp(false);
@@ -124,14 +244,7 @@ bool MqttMessageBroadcaster::Start() {
         }
     );
 
-    try {
-        client_->connect();
-    } catch (const std::exception& e) {
-        LOG_ERROR << "could not reach mqtt broker at " << settings_.host << ':' << settings_.port
-                  << ": " << e.what();
-        return false;
-    }
-
+    boost::asio::post(io_, [this] { StartAsyncConnect(); });
     network_ = std::thread([this] { io_.run(); });
     return true;
 }
@@ -144,10 +257,12 @@ void MqttMessageBroadcaster::Stop() {
 
     boost::asio::post(io_, [this] {
         reconnect_timer_.cancel();
+        AbortPendingConnect();
         try {
             if (connected_.load(std::memory_order_acquire)) {
                 client_->disconnect();
             }
+            client_->force_disconnect();
         } catch (const std::exception& e) {
             LOG_WARN << "mqtt broadcaster disconnect was not clean: " << e.what();
         }

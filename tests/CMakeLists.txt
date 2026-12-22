@@ -42,6 +42,11 @@ if(COMMUNICATION_BUILD_ADAPTERS)
     GTest::gtest GTest::gmock GTest::gtest_main)
   gtest_discover_tests(communication_adapter_tests)
 
+  add_executable(communication_persistence_integration_tests
+    integration/PersistenceAndCacheIntegrationTest.cpp)
+  target_link_libraries(communication_persistence_integration_tests PRIVATE
+    communication_adapters communication_warnings GTest::gtest)
+
   add_executable(communication_integration_tests
     integration/CommunicationIntegrationTest.cpp)
   target_link_libraries(communication_integration_tests PRIVATE

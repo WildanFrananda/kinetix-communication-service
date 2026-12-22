@@ -96,21 +96,32 @@ src/
 ## Running & Testing
 
 ```sh
-# Fast build (domain + use cases + unit tests, no external libs)
-cmake --preset dev -DCOMMUNICATION_WERROR=ON
-cmake --build build
+# Fast build (domain + use cases + unit tests, no external libs; works on Linux and macOS)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCOMMUNICATION_BUILD_ADAPTERS=OFF -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
+cmake --build build --parallel
 ./build/tests/communication_unit_tests
 
-# Full build (adapters, binary, adapter tests, integration test binary)
+# Full build (adapters, binary, adapter tests, persistence & EMQX integration test binaries)
 ./bin/sync-contracts
-cmake --preset full -DCOMMUNICATION_WERROR=ON
-cmake --build build-full
+cmake -S . -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCOMMUNICATION_BUILD_ADAPTERS=ON -DCOMMUNICATION_BUILD_TESTS=ON -DCOMMUNICATION_WERROR=ON
+cmake --build build-full --parallel
 ./build-full/tests/communication_unit_tests
 ./build-full/tests/communication_adapter_tests
 
 # Apply SQL migrations
 COMMUNICATION_DATABASE_URL=... COMMUNICATION_MIGRATIONS_DIR=./migrations \
   ./build-full/src/adapters/kinetix-communication-service --migrate
+
+# Run PostgreSQL 16 + Valkey 8 persistence/cache integration suite (Linux with libqt6sql6-psql)
+COMMUNICATION_TEST_DATABASE_URL=... COMMUNICATION_TEST_REDIS_URL=... \
+  COMMUNICATION_TEST_MIGRATIONS_DIR=./migrations \
+  ./build-full/tests/communication_persistence_integration_tests
+
+# Run full E2E EMQX 5.9+ mTLS + RS256 JWKS + ACL suite (spawns ephemeral PKI, JWKS, and EMQX 5.9)
+COMMUNICATION_TEST_DATABASE_URL=... COMMUNICATION_TEST_REDIS_URL=... \
+  bash tests/integration/run-e2e-ci.sh ./build-full/tests/communication_integration_tests
 ```
 
-**macOS note:** Homebrew's Qt package does not ship the `QPSQL` driver; full PostgreSQL runtime and `communication_integration_tests` run on Linux (CI and Docker with `libqt6sql6-psql`).
+**Platform note:** macOS developers can alternatively pass `--preset dev` or `--preset full` from `CMakePresets.json` (which configure Homebrew prefixes for Darwin). Homebrew's Qt package does not ship the `QPSQL` driver, so `communication_persistence_integration_tests` and `communication_integration_tests` execute automatically on Linux in GitHub Actions CI (`adapters-and-integration` job) with PostgreSQL 16, Valkey 8, and EMQX 5.9.0.

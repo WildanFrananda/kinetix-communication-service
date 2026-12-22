@@ -26,6 +26,12 @@ class PostgresReadStateRepository final : public ports::IReadStateRepository {
         std::chrono::system_clock::time_point updated_at
     ) override;
 
+    [[nodiscard]] std::expected<void, domain::CommunicationError> MarkReceiptPublished(
+        const domain::ConversationId& conversation,
+        const domain::PrincipalId& reader,
+        const domain::MessageId& message_id
+    ) override;
+
     [[nodiscard]] std::expected<std::vector<ports::ConversationReadSnapshot>, domain::CommunicationError>
     FindForPrincipal(
         const domain::PrincipalId& principal,

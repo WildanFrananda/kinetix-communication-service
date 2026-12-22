@@ -30,6 +30,8 @@ class MqttCommandDispatcher {
     static constexpr std::size_t kMaxOutboxPayloadBytes = 16384;
     static constexpr std::size_t kMaxReadPayloadBytes = 512;
     static constexpr std::size_t kMaxPresencePayloadBytes = 8192;
+    static constexpr std::size_t kMaxCorrelationDataBytes = 256;
+    static constexpr std::size_t kMaxReplyPayloadBytes = 16384;
 
     MqttCommandDispatcher(
         std::string topic_prefix,

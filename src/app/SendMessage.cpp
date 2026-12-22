@@ -79,7 +79,11 @@ std::expected<SentMessage, CommunicationError> SendMessage::Execute(
     if (appended->created) {
         static_cast<void>(presence_unread_->TouchPresence(*from));
         if (const auto recipient = thread.CounterpartOf(*from)) {
-            static_cast<void>(presence_unread_->IncrementUnread(*recipient, thread.Id()));
+            const auto sent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     appended->message.SentAt().time_since_epoch()
+            )
+                                     .count();
+            static_cast<void>(presence_unread_->IncrementUnread(*recipient, thread.Id(), sent_ms));
         }
     }
 

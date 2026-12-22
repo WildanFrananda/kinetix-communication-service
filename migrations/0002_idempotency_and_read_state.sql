@@ -1,5 +1,12 @@
 ALTER TABLE messages
-    ADD COLUMN client_msg_id TEXT NOT NULL;
+    ADD COLUMN client_msg_id TEXT;
+
+UPDATE messages
+    SET client_msg_id = 'legacy-' || id
+    WHERE client_msg_id IS NULL;
+
+ALTER TABLE messages
+    ALTER COLUMN client_msg_id SET NOT NULL;
 
 CREATE UNIQUE INDEX messages_idempotent_per_sender
     ON messages (sender, client_msg_id);
@@ -13,6 +20,7 @@ CREATE TABLE conversation_read_states (
     last_read_message_id TEXT        NOT NULL REFERENCES messages (id),
     last_read_sent_at    TIMESTAMPTZ NOT NULL,
     updated_at           TIMESTAMPTZ NOT NULL,
+    receipt_pending      BOOLEAN     NOT NULL DEFAULT TRUE,
 
     PRIMARY KEY (conversation_id, principal_id)
 );

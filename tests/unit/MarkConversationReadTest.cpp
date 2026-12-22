@@ -64,7 +64,9 @@ class MarkConversationReadTest : public ::testing::Test {
     void CacheWorks() {
         ON_CALL(*presence_unread_, TouchPresence(_))
             .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
-        ON_CALL(*presence_unread_, SetUnread(_, _, _))
+        ON_CALL(*presence_unread_, SetUnread(_, _, _, _))
+            .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
+        ON_CALL(*read_states_, MarkReceiptPublished(_, _, _))
             .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
     }
 };
@@ -84,18 +86,30 @@ TEST_F(MarkConversationReadTest, AdvancesReadCursorSyncsExactUnreadAndBroadcasts
         .WillOnce(Return(ports::ReadAdvanceResult{
             .state = committed,
             .advanced = true,
+            .receipt_pending = true,
             .unread_count = 2,
+            .last_read_sent_at_ms = 1'700'000'000'000,
         }));
     EXPECT_CALL(
         *presence_unread_,
         SetUnread(
             communication::testing::Principal("buyer"),
             communication::testing::ConversationId("conv-1"),
-            2
+            2,
+            1'700'000'000'000
         )
     )
         .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
     EXPECT_CALL(*broadcaster_, PublishReadReceipt(_, committed, 2))
+        .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
+    EXPECT_CALL(
+        *read_states_,
+        MarkReceiptPublished(
+            communication::testing::ConversationId("conv-1"),
+            communication::testing::Principal("buyer"),
+            communication::testing::MessageId("msg-5")
+        )
+    )
         .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
 
     const auto result = Subject().Execute("buyer", "conv-1", "msg-5");
@@ -122,7 +136,9 @@ TEST_F(MarkConversationReadTest, StaleOrDuplicateCursorDoesNotBroadcastReceipt) 
         .WillOnce(Return(ports::ReadAdvanceResult{
             .state = existing,
             .advanced = false,
+            .receipt_pending = false,
             .unread_count = 0,
+            .last_read_sent_at_ms = 1'700'000'000'000,
         }));
     EXPECT_CALL(*broadcaster_, PublishReadReceipt(_, _, _)).Times(0);
 
@@ -132,6 +148,58 @@ TEST_F(MarkConversationReadTest, StaleOrDuplicateCursorDoesNotBroadcastReceipt) 
     EXPECT_FALSE(result->advanced);
     EXPECT_FALSE(result->receipt_broadcast);
     EXPECT_EQ(result->state.LastReadMessage(), communication::testing::MessageId("msg-9"));
+}
+
+TEST_F(MarkConversationReadTest, RetriesPendingReceiptWhenBroadcasterFailsThenRecovers) {
+    ConversationExists();
+    MessageExists();
+    CacheWorks();
+
+    const domain::ReadState committed(
+        communication::testing::ConversationId("conv-1"),
+        communication::testing::Principal("buyer"),
+        communication::testing::MessageId("msg-5"),
+        kNoon
+    );
+
+    EXPECT_CALL(*read_states_, Advance(_, _, _, kNoon))
+        .WillOnce(Return(ports::ReadAdvanceResult{
+            .state = committed,
+            .advanced = true,
+            .receipt_pending = true,
+            .unread_count = 0,
+            .last_read_sent_at_ms = 1'700'000'000'000,
+        }))
+        .WillOnce(Return(ports::ReadAdvanceResult{
+            .state = committed,
+            .advanced = false,
+            .receipt_pending = true,
+            .unread_count = 0,
+            .last_read_sent_at_ms = 1'700'000'000'000,
+        }));
+
+    EXPECT_CALL(*broadcaster_, PublishReadReceipt(_, committed, 0))
+        .WillOnce(Return(std::unexpected(domain::CommunicationError::kDependencyUnavailable)))
+        .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
+
+    EXPECT_CALL(
+        *read_states_,
+        MarkReceiptPublished(
+            communication::testing::ConversationId("conv-1"),
+            communication::testing::Principal("buyer"),
+            communication::testing::MessageId("msg-5")
+        )
+    )
+        .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
+
+    const auto first = Subject().Execute("buyer", "conv-1", "msg-5");
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), domain::CommunicationError::kDependencyUnavailable);
+
+    const auto retry = Subject().Execute("buyer", "conv-1", "msg-5");
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_FALSE(retry->advanced);
+    EXPECT_TRUE(retry->receipt_broadcast);
 }
 
 TEST_F(MarkConversationReadTest, RefusesNonParticipantEvenWhenConversationExists) {

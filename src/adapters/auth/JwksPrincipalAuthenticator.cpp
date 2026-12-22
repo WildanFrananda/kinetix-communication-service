@@ -245,6 +245,11 @@ JwksPrincipalAuthenticator::JwksPrincipalAuthenticator(
 }
 
 JwksPrincipalAuthenticator::~JwksPrincipalAuthenticator() {
+    stopping_.store(true, std::memory_order_release);
+    bg_cv_.notify_all();
+    if (background_refresh_.joinable()) {
+        background_refresh_.join();
+    }
     if (http_loop_) {
         http_loop_->getLoop()->quit();
     }
@@ -252,6 +257,35 @@ JwksPrincipalAuthenticator::~JwksPrincipalAuthenticator() {
 
 bool JwksPrincipalAuthenticator::WarmUp() {
     return RefreshKeys(true).has_value();
+}
+
+void JwksPrincipalAuthenticator::StartBackgroundRefresh() {
+    if (background_refresh_.joinable()) {
+        return;
+    }
+    background_refresh_ = std::thread([this] {
+        const auto retry_wait =
+            config_.min_forced_refresh_gap > std::chrono::seconds(0)
+                ? config_.min_forced_refresh_gap
+                : std::chrono::seconds(5);
+        const auto steady_wait =
+            config_.refresh_interval > std::chrono::seconds(2)
+                ? config_.refresh_interval / 2
+                : std::chrono::seconds(1);
+
+        std::unique_lock lock(bg_mutex_);
+        while (!stopping_.load(std::memory_order_acquire)) {
+            const auto delay = IsReady() ? steady_wait : retry_wait;
+            if (bg_cv_.wait_for(lock, delay, [this] {
+                    return stopping_.load(std::memory_order_acquire);
+                })) {
+                break;
+            }
+            lock.unlock();
+            static_cast<void>(RefreshKeys(false));
+            lock.lock();
+        }
+    });
 }
 
 bool JwksPrincipalAuthenticator::IsReady() const noexcept {
@@ -305,7 +339,8 @@ JwksPrincipalAuthenticator::ParseJwks(std::string_view json) {
         if (!entry.isObject()) {
             continue;
         }
-        if (!entry.isMember("kty") || entry["kty"].asString() != "RSA") {
+        if (!entry.isMember("kty") || !entry["kty"].isString() ||
+            entry["kty"].asString() != "RSA") {
             continue;
         }
         if (entry.isMember("use") && entry["use"].isString() && entry["use"].asString() != "sig") {
@@ -343,10 +378,19 @@ std::expected<void, CommunicationError> JwksPrincipalAuthenticator::RefreshKeys(
     const auto now = clock_->Now();
     {
         std::shared_lock lock(mutex_);
-        if (!forced && loaded_once_ && (now - last_refresh_) < config_.refresh_interval) {
-            return {};
+        if (!forced && loaded_once_) {
+            if ((now - last_refresh_) < config_.refresh_interval) {
+                return {};
+            }
+            if (last_refresh_failed_ && now < next_retry_after_) {
+                return std::unexpected(CommunicationError::kDependencyUnavailable);
+            }
         }
-        if (forced && loaded_once_ && (now - last_forced_attempt_) < config_.min_forced_refresh_gap) {
+        if (forced && loaded_once_ &&
+            (now - last_forced_attempt_) < config_.min_forced_refresh_gap) {
+            if (last_refresh_failed_) {
+                return std::unexpected(CommunicationError::kDependencyUnavailable);
+            }
             return {};
         }
     }
@@ -358,7 +402,9 @@ std::expected<void, CommunicationError> JwksPrincipalAuthenticator::RefreshKeys(
         }
         LOG_ERROR << "failed to fetch JWKS from " << config_.jwks_url;
         std::unique_lock lock(mutex_);
+        last_refresh_failed_ = true;
         last_forced_attempt_ = now;
+        next_retry_after_ = now + config_.min_forced_refresh_gap;
         return std::unexpected(CommunicationError::kDependencyUnavailable);
     }
 
@@ -369,7 +415,9 @@ std::expected<void, CommunicationError> JwksPrincipalAuthenticator::RefreshKeys(
         }
         LOG_ERROR << "JWKS from " << config_.jwks_url << " contained no usable RS256 keys";
         std::unique_lock lock(mutex_);
+        last_refresh_failed_ = true;
         last_forced_attempt_ = now;
+        next_retry_after_ = now + config_.min_forced_refresh_gap;
         return std::unexpected(CommunicationError::kDependencyUnavailable);
     }
 
@@ -377,8 +425,10 @@ std::expected<void, CommunicationError> JwksPrincipalAuthenticator::RefreshKeys(
         std::unique_lock lock(mutex_);
         keys_ = std::move(*parsed);
         loaded_once_ = true;
+        last_refresh_failed_ = false;
         last_refresh_ = now;
         last_forced_attempt_ = now;
+        next_retry_after_ = {};
     }
     if (metrics_) {
         metrics_->IncJwksRefreshSuccess();
@@ -395,6 +445,12 @@ JwksPrincipalAuthenticator::ResolveKey(const std::string& kid) {
         if (!loaded_once_) {
             needs_scheduled_refresh = true;
         } else if ((now - last_refresh_) >= config_.refresh_interval) {
+            if (last_refresh_failed_ && now < next_retry_after_) {
+                if (const auto it = keys_.find(kid); it != keys_.end()) {
+                    return it->second;
+                }
+                return std::unexpected(CommunicationError::kDependencyUnavailable);
+            }
             needs_scheduled_refresh = true;
         } else if (const auto it = keys_.find(kid); it != keys_.end()) {
             return it->second;

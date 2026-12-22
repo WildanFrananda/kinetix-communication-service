@@ -57,30 +57,47 @@ std::expected<std::vector<ConversationView>, CommunicationError> ListConversatio
         by_conversation.emplace(std::move(key), std::move(snapshot));
     }
 
+    bool redis_healthy = true;
     std::vector<ConversationView> views;
     views.reserve(listed->size());
     for (auto& conversation : *listed) {
         std::int64_t unread = 0;
+        std::int64_t watermark_ms = 0;
         std::optional<domain::MessageId> last_read;
 
         if (const auto found = by_conversation.find(conversation.Id().Value());
             found != by_conversation.end()) {
             unread = found->second.unread_count;
+            watermark_ms = found->second.watermark_ms;
             last_read = found->second.last_read_message;
         }
 
-        const auto cached = presence_unread_->GetUnread(*asked_by, conversation.Id());
-        if (cached && !cached->has_value()) {
-            static_cast<void>(presence_unread_->SetUnread(*asked_by, conversation.Id(), unread));
-        } else if (cached && cached->has_value() && **cached != unread) {
-            static_cast<void>(presence_unread_->SetUnread(*asked_by, conversation.Id(), unread));
+        if (redis_healthy) {
+            const auto cached = presence_unread_->GetUnread(*asked_by, conversation.Id());
+            if (!cached) {
+                redis_healthy = false;
+            } else if (!cached->has_value() || **cached != unread) {
+                const auto synced = presence_unread_->SetUnread(
+                    *asked_by,
+                    conversation.Id(),
+                    unread,
+                    watermark_ms
+                );
+                if (!synced) {
+                    redis_healthy = false;
+                }
+            }
         }
 
         bool counterpart_online = false;
-        if (const auto counterpart = conversation.CounterpartOf(*asked_by)) {
-            const auto online = presence_unread_->IsOnline(*counterpart);
-            if (online) {
-                counterpart_online = *online;
+        if (redis_healthy) {
+            if (const auto counterpart = conversation.CounterpartOf(*asked_by)) {
+                const auto online = presence_unread_->IsOnline(*counterpart);
+                if (!online) {
+                    redis_healthy = false;
+                } else {
+                    counterpart_online = *online;
+                }
             }
         }
 

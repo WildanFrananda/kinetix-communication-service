@@ -2,9 +2,9 @@
 .github
 .vscode
 .contracts
+.env
+.env.*
 build
-build-full
-build-ci
-build-docker
+build-*
 compile_commands.json
 *.log

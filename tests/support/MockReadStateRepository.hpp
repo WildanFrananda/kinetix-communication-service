@@ -22,6 +22,12 @@ class MockReadStateRepository : public ports::IReadStateRepository {
         (override)
     );
     MOCK_METHOD(
+        (std::expected<void, domain::CommunicationError>),
+        MarkReceiptPublished,
+        (const domain::ConversationId&, const domain::PrincipalId&, const domain::MessageId&),
+        (override)
+    );
+    MOCK_METHOD(
         (std::expected<std::vector<ports::ConversationReadSnapshot>, domain::CommunicationError>),
         FindForPrincipal,
         (const domain::PrincipalId&, const std::vector<domain::ConversationId>&),

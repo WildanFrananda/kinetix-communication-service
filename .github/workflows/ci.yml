@@ -1,13 +1,35 @@
 name: CI
 
+# Paired with .gitlab-ci.yml. Every gate fails closed: compiler warnings are errors,
+# migrations must be idempotent on an empty PostgreSQL 16 database, persistence/cache
+# integration tests run against real PostgreSQL 16 + Valkey 8, and E2E MQTT tests run
+# against a real single-node EMQX 5.9+ broker with ephemeral mTLS PKI and RS256 JWKS.
+
 on:
   pull_request:
   push:
-    branches: [main, development]
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Enforce contract, header, hexagonal boundary, and Docker hygiene
+        run: sh bin/check-hygiene
+
   domain-unit:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       matrix:
         compiler:
@@ -24,30 +46,51 @@ jobs:
             cxx_flags: "-stdlib=libc++"
             linker_flags: "-stdlib=libc++"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install toolchain
+        env:
+          COMPILER_PACKAGES: ${{ matrix.compiler.packages }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.compiler.packages }}
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends cmake ninja-build $COMPILER_PACKAGES
 
       - name: Configure and test domain & application layers
         env:
           CC: ${{ matrix.compiler.cc }}
           CXX: ${{ matrix.compiler.cxx }}
+          EXTRA_CXX_FLAGS: ${{ matrix.compiler.cxx_flags }}
+          EXTRA_LINKER_FLAGS: ${{ matrix.compiler.linker_flags }}
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_FLAGS="${{ matrix.compiler.cxx_flags }}" \
-            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.compiler.linker_flags }}" \
+            -DCMAKE_CXX_FLAGS="$EXTRA_CXX_FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="$EXTRA_LINKER_FLAGS" \
             -DCOMMUNICATION_BUILD_ADAPTERS=OFF \
             -DCOMMUNICATION_BUILD_TESTS=ON \
             -DCOMMUNICATION_WERROR=ON
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
+          ./build/tests/communication_unit_tests --gtest_output=xml:unit-results.xml
+
+      - name: Assert unit suite discovered and ran tests
+        run: |
+          grep -qE 'tests="[1-9][0-9]+"' unit-results.xml || {
+            echo "domain unit suite did not run expected tests"
+            cat unit-results.xml
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: unit-results-${{ matrix.compiler.name }}
+          path: unit-results.xml
+          retention-days: 7
 
   adapters-and-integration:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16-alpine
@@ -65,49 +108,187 @@ jobs:
         options: >-
           --health-cmd="valkey-cli ping"
           --health-interval=10s --health-timeout=5s --health-retries=5
+    env:
+      DROGON_TAG: v1.9.11
+      COMMUNICATION_TEST_DATABASE_URL: postgres://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_communication_test?sslmode=disable
+      COMMUNICATION_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      COMMUNICATION_TEST_MIGRATIONS_DIR: ${{ github.workspace }}/migrations
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Linux C++ adapter dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config git openssl \
-            qt6-base-dev libqt6sql6-psql libgrpc++-dev libprotobuf-dev \
+            build-essential cmake ninja-build pkg-config git openssl curl python3 \
+            postgresql-client qt6-base-dev libqt6sql6-psql libgrpc++-dev libprotobuf-dev \
             librange-v3-dev protobuf-compiler protobuf-compiler-grpc libboost-dev \
             libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev libbrotli-dev libc-ares-dev
 
+      - name: Restore cached Drogon build
+        id: cache-drogon
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/drogon-install
+          key: drogon-ubuntu-24.04-${{ env.DROGON_TAG }}
+
       - name: Build and install Drogon
+        if: steps.cache-drogon.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch v1.9.11 --recurse-submodules \
+          git clone --depth 1 --branch "$DROGON_TAG" --recurse-submodules \
             https://github.com/drogonframework/drogon.git /tmp/drogon
           cmake -S /tmp/drogon -B /tmp/drogon-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/drogon-install \
             -DBUILD_EXAMPLES=OFF -DBUILD_ORM=OFF -DBUILD_CTL=OFF \
             -DBUILD_TESTING=OFF -DBUILD_REDIS=OFF -DBUILD_SQLITE=OFF \
             -DBUILD_POSTGRESQL=OFF -DBUILD_MYSQL=OFF
           cmake --build /tmp/drogon-build --parallel
-          sudo cmake --install /tmp/drogon-build
-          sudo ldconfig
+          cmake --install /tmp/drogon-build
 
       - name: Fetch pinned wire contracts
         run: sh bin/sync-contracts
 
-      - name: Build full service and adapter tests with -Werror
+      - name: Build full service and all test suites with -Werror
         run: |
+          mkdir -p test-results
           cmake -S . -B build-ci -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/drogon-install \
             -DCOMMUNICATION_BUILD_ADAPTERS=ON \
             -DCOMMUNICATION_BUILD_TESTS=ON \
             -DCOMMUNICATION_WERROR=ON
           cmake --build build-ci --parallel
-          ./build-ci/tests/communication_unit_tests
-          ./build-ci/tests/communication_adapter_tests
 
-      - name: Verify SQL migrator against PostgreSQL
-        env:
-          COMMUNICATION_DATABASE_URL: postgres://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_communication_test?sslmode=disable
-          COMMUNICATION_MIGRATIONS_DIR: ${{ github.workspace }}/migrations
+      - name: Run unit and adapter test suites
         run: |
-          ./build-ci/src/adapters/kinetix-communication-service --migrate
-          ./build-ci/src/adapters/kinetix-communication-service --migrate
+          ./build-ci/tests/communication_unit_tests --gtest_output=xml:test-results/unit.xml
+          ./build-ci/tests/communication_adapter_tests --gtest_output=xml:test-results/adapters.xml
+
+      - name: Verify SQL migrator idempotency and schema against PostgreSQL
+        env:
+          COMMUNICATION_DATABASE_URL: ${{ env.COMMUNICATION_TEST_DATABASE_URL }}
+          COMMUNICATION_MIGRATIONS_DIR: ${{ env.COMMUNICATION_TEST_MIGRATIONS_DIR }}
+        run: |
+          first_out="$(./build-ci/src/adapters/kinetix-communication-service --migrate 2>&1)"
+          printf '%s\n' "$first_out"
+          printf '%s\n' "$first_out" | grep -qE 'applied [1-9][0-9]* database migration\(s\)' || {
+            echo "first migration run did not apply migrations"
+            exit 1
+          }
+
+          second_out="$(./build-ci/src/adapters/kinetix-communication-service --migrate 2>&1)"
+          printf '%s\n' "$second_out"
+          printf '%s\n' "$second_out" | grep -q 'applied 0 database migration(s)' || {
+            echo "second migration run was not idempotent"
+            exit 1
+          }
+
+          applied="$(PGPASSWORD=ci-ephemeral-not-a-deployed-credential \
+            psql -h 127.0.0.1 -U ci -d kinetix_communication_test -tAc \
+            'SELECT COUNT(*) FROM schema_migrations' | tr -d '[:space:]')"
+          test "$applied" -ge 2 || {
+            echo "expected >= 2 rows in schema_migrations, got: $applied"
+            exit 1
+          }
+          echo "$applied migration(s) recorded in schema_migrations"
+
+      - name: Run PostgreSQL 16 + Valkey 8 persistence & cache integration tests
+        run: |
+          ./build-ci/tests/communication_persistence_integration_tests \
+            --gtest_output=xml:test-results/persistence-integration.xml
+
+      - name: Run end-to-end EMQX 5.9+ mTLS, RS256 JWKS, and ACL integration tests
+        run: |
+          bash tests/integration/run-e2e-ci.sh \
+            ./build-ci/tests/communication_integration_tests \
+            --gtest_output=xml:test-results/e2e-emqx.xml
+
+      - name: Assert every test suite actually executed
+        run: |
+          for report in unit.xml adapters.xml persistence-integration.xml e2e-emqx.xml; do
+            path="test-results/$report"
+            test -f "$path" || { echo "missing test report: $path"; exit 1; }
+            grep -qE 'tests="[1-9][0-9]*"' "$path" || {
+              echo "report $path recorded zero tests"
+              cat "$path"
+              exit 1
+            }
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: integration-test-results
+          path: test-results/*.xml
+          retention-days: 7
+
+  docker-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build production Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: kinetix-communication-service:ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      - name: Verify non-root user, image hygiene, shared libraries, and fail-fast startup
+        env:
+          IMAGE: kinetix-communication-service:ci-${{ github.sha }}
+        run: |
+          user="$(docker image inspect -f '{{.Config.User}}' "$IMAGE")"
+          case "$user" in
+            ""|"0"|"root"|"0:0")
+              echo "image runs as root (USER='$user')"
+              exit 1
+              ;;
+            *)
+              echo "image runs as '$user'"
+              ;;
+          esac
+
+          listing="$(docker run --rm --entrypoint sh "$IMAGE" -c 'ls -a /app / 2>/dev/null' || true)"
+          found="$(printf '%s\n' "$listing" | grep -E '^\.(git|env)$' | sort -u || true)"
+          if [ -n "$found" ]; then
+            echo "forbidden files found inside image:"
+            printf '  %s\n' "$found"
+            exit 1
+          fi
+
+          ldd_out="$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /usr/local/bin/kinetix-communication-service')"
+          if printf '%s\n' "$ldd_out" | grep -q 'not found'; then
+            echo "unresolved shared libraries in final image:"
+            printf '%s\n' "$ldd_out"
+            exit 1
+          fi
+
+          if out="$(docker run --rm "$IMAGE" 2>&1)"; then
+            echo "server unexpectedly succeeded without required environment variables"
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'COMMUNICATION_DATABASE_URL is required' || {
+            echo "server did not fail fast with configuration error:"
+            printf '%s\n' "$out"
+            exit 1
+          }
+
+          if mig_out="$(docker run --rm "$IMAGE" --migrate 2>&1)"; then
+            echo "migrator unexpectedly succeeded without required environment variables"
+            exit 1
+          fi
+          printf '%s\n' "$mig_out" | grep -q 'COMMUNICATION_DATABASE_URL is required' || {
+            echo "migrator did not fail fast with configuration error:"
+            printf '%s\n' "$mig_out"
+            exit 1
+          }

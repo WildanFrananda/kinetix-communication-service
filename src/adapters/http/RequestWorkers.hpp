@@ -12,7 +12,9 @@ namespace communication::adapters::http {
 
 class RequestWorkers {
   public:
-    explicit RequestWorkers(std::size_t threads);
+    static constexpr std::size_t kDefaultMaxQueued = 256;
+
+    explicit RequestWorkers(std::size_t threads, std::size_t max_queued = kDefaultMaxQueued);
     ~RequestWorkers();
 
     RequestWorkers(const RequestWorkers&) = delete;
@@ -25,6 +27,7 @@ class RequestWorkers {
   private:
     void Run();
 
+    std::size_t max_queued_;
     std::mutex lock_;
     std::condition_variable wake_;
     std::queue<std::function<void()>> work_;

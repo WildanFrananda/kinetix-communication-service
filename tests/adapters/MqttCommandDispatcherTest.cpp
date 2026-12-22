@@ -94,7 +94,7 @@ TEST_F(MqttCommandDispatcherTest, AcceptsValidBinaryOutboxAndPublishesCorrelated
         .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
     ON_CALL(*presence_unread_, TouchPresence(_))
         .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
-    ON_CALL(*presence_unread_, IncrementUnread(_, _))
+    ON_CALL(*presence_unread_, IncrementUnread(_, _, _))
         .WillByDefault(Return(std::expected<std::int64_t, domain::CommunicationError>{1}));
 
     ::communication::v1::SendMessageCommand cmd;
@@ -185,11 +185,15 @@ TEST_F(MqttCommandDispatcherTest, HandlesMarkReadSecurityPrivacyAndFeedback) {
         .WillByDefault(Return(ports::ReadAdvanceResult{
             .state = state,
             .advanced = true,
+            .receipt_pending = true,
             .unread_count = 1,
+            .last_read_sent_at_ms = 1'700'000'000'000,
         }));
+    ON_CALL(*read_states_, MarkReceiptPublished(_, _, _))
+        .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
     ON_CALL(*presence_unread_, TouchPresence(_))
         .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
-    ON_CALL(*presence_unread_, SetUnread(_, _, _))
+    ON_CALL(*presence_unread_, SetUnread(_, _, _, _))
         .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
     ON_CALL(*broadcaster_, PublishReadReceipt(_, _, _))
         .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
@@ -223,6 +227,32 @@ TEST_F(MqttCommandDispatcherTest, RejectsOversizedReadPayloadWithoutCrashing) {
 
     EXPECT_TRUE(decision.send_puback);
     ASSERT_TRUE(decision.reply.has_value());
+    ::communication::v1::CommandReply reply;
+    ASSERT_TRUE(reply.ParseFromString(decision.reply->payload));
+    ASSERT_TRUE(reply.has_mark_read());
+    EXPECT_EQ(reply.mark_read().status(), ::communication::v1::COMMAND_STATUS_REFUSED);
+    EXPECT_EQ(reply.mark_read().error(), "malformed_input");
+}
+
+TEST_F(MqttCommandDispatcherTest, RejectsOversizedCorrelationDataWithBoundedRefusal) {
+    ConversationExists();
+    ::communication::v1::MarkReadCommand cmd;
+    cmd.set_client_req_id("req-1");
+    cmd.set_conversation_id("conv-1");
+    cmd.set_last_read_message_id("msg-5");
+
+    const std::string huge_corr(MqttCommandDispatcher::kMaxCorrelationDataBytes + 512, 'c');
+    const auto decision = Subject().Handle(
+        "kinetix/communication/principals/buyer/read",
+        wire::SerializeBinary(cmd),
+        false,
+        huge_corr
+    );
+
+    EXPECT_TRUE(decision.send_puback);
+    ASSERT_TRUE(decision.reply.has_value());
+    EXPECT_LE(decision.reply->correlation_data.size(), MqttCommandDispatcher::kMaxCorrelationDataBytes);
+    EXPECT_LE(decision.reply->payload.size(), MqttCommandDispatcher::kMaxReplyPayloadBytes);
     ::communication::v1::CommandReply reply;
     ASSERT_TRUE(reply.ParseFromString(decision.reply->payload));
     ASSERT_TRUE(reply.has_mark_read());

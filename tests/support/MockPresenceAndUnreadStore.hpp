@@ -40,13 +40,13 @@ class MockPresenceAndUnreadStore : public ports::IPresenceAndUnreadStore {
     MOCK_METHOD(
         (std::expected<std::int64_t, domain::CommunicationError>),
         IncrementUnread,
-        (const domain::PrincipalId&, const domain::ConversationId&),
+        (const domain::PrincipalId&, const domain::ConversationId&, std::int64_t),
         (override)
     );
     MOCK_METHOD(
         (std::expected<void, domain::CommunicationError>),
         SetUnread,
-        (const domain::PrincipalId&, const domain::ConversationId&, std::int64_t),
+        (const domain::PrincipalId&, const domain::ConversationId&, std::int64_t, std::int64_t),
         (override)
     );
     MOCK_METHOD(

@@ -6,6 +6,7 @@
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/connect.hpp>
 #include <boost/asio/read.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <trantor/utils/Logger.h>
@@ -29,6 +30,80 @@ using domain::CommunicationError;
 ) {
     return "communication:unread:" + principal.Value() + ":" + conversation.Value();
 }
+
+[[nodiscard]] std::string UnreadMetaKey(
+    const domain::PrincipalId& principal,
+    const domain::ConversationId& conversation
+) {
+    return "communication:unread_meta:" + principal.Value() + ":" + conversation.Value();
+}
+
+constexpr const char* kLuaConnect =
+    "local ttl = tonumber(ARGV[2]) "
+    "redis.call('SADD', KEYS[1], ARGV[1]) "
+    "redis.call('EXPIRE', KEYS[1], ttl) "
+    "redis.call('SET', KEYS[2], '1', 'EX', ttl) "
+    "return 1";
+
+constexpr const char* kLuaDisconnect =
+    "local ttl = tonumber(ARGV[2]) "
+    "redis.call('SREM', KEYS[1], ARGV[1]) "
+    "if redis.call('SCARD', KEYS[1]) == 0 then "
+    "  redis.call('DEL', KEYS[2]) "
+    "else "
+    "  redis.call('EXPIRE', KEYS[1], ttl) "
+    "end "
+    "return 1";
+
+constexpr const char* kLuaTouchPresence =
+    "local ttl = tonumber(ARGV[1]) "
+    "redis.call('SET', KEYS[2], '1', 'EX', ttl) "
+    "if redis.call('EXISTS', KEYS[1]) == 1 then "
+    "  redis.call('EXPIRE', KEYS[1], ttl) "
+    "end "
+    "return 1";
+
+constexpr const char* kLuaRefreshSession =
+    "local ttl = tonumber(ARGV[2]) "
+    "if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then "
+    "  redis.call('EXPIRE', KEYS[1], ttl) "
+    "  redis.call('SET', KEYS[2], '1', 'EX', ttl) "
+    "  return 1 "
+    "end "
+    "return 0";
+
+constexpr const char* kLuaIncrementUnread =
+    "local msg_ms = tonumber(ARGV[1]) "
+    "local ttl = tonumber(ARGV[2]) "
+    "local read_ms = tonumber(redis.call('HGET', KEYS[2], 'read_ms') or '0') "
+    "if msg_ms > 0 and read_ms > 0 and msg_ms <= read_ms then "
+    "  return tonumber(redis.call('GET', KEYS[1]) or '0') "
+    "end "
+    "local count = redis.call('INCR', KEYS[1]) "
+    "redis.call('EXPIRE', KEYS[1], ttl) "
+    "local max_ms = tonumber(redis.call('HGET', KEYS[2], 'max_msg_ms') or '0') "
+    "if msg_ms > max_ms then "
+    "  redis.call('HSET', KEYS[2], 'max_msg_ms', tostring(msg_ms)) "
+    "end "
+    "redis.call('EXPIRE', KEYS[2], ttl) "
+    "return count";
+
+constexpr const char* kLuaSetUnread =
+    "local count = ARGV[1] "
+    "local wm = tonumber(ARGV[2]) "
+    "local ttl = tonumber(ARGV[3]) "
+    "local cur_read = tonumber(redis.call('HGET', KEYS[2], 'read_ms') or '0') "
+    "local cur_max = tonumber(redis.call('HGET', KEYS[2], 'max_msg_ms') or '0') "
+    "if wm == 0 then "
+    "  redis.call('DEL', KEYS[2]) "
+    "elseif wm < cur_read or wm < cur_max then "
+    "  return 0 "
+    "else "
+    "  redis.call('HSET', KEYS[2], 'read_ms', tostring(wm)) "
+    "  redis.call('EXPIRE', KEYS[2], ttl) "
+    "end "
+    "redis.call('SET', KEYS[1], count, 'EX', ttl) "
+    "return 1";
 
 [[nodiscard]] std::string EncodeRespCommand(const std::vector<std::string>& args) {
     std::string out = "*" + std::to_string(args.size()) + "\r\n";
@@ -140,12 +215,72 @@ RedisPresenceAndUnreadStore::RedisPresenceAndUnreadStore(
     if (config_.endpoint.use_tls && !config_.ca_cert_path.empty()) {
         ssl_ctx_.load_verify_file(config_.ca_cert_path);
         ssl_ctx_.set_verify_mode(boost::asio::ssl::verify_peer);
+        ssl_ctx_.set_verify_callback(
+            boost::asio::ssl::host_name_verification(config_.endpoint.host)
+        );
     }
 }
 
 RedisPresenceAndUnreadStore::~RedisPresenceAndUnreadStore() {
+    stopping_.store(true, std::memory_order_release);
+    refresh_cv_.notify_all();
+    if (refresher_.joinable()) {
+        refresher_.join();
+    }
     std::lock_guard lock(mutex_);
     CloseLocked();
+}
+
+void RedisPresenceAndUnreadStore::StartPresenceRefresher() {
+    if (refresher_.joinable()) {
+        return;
+    }
+    refresher_ = std::thread([this] {
+        const auto interval = config_.presence_ttl > std::chrono::seconds(2)
+                                  ? config_.presence_ttl / 2
+                                  : std::chrono::seconds(1);
+        std::unique_lock lock(sessions_mutex_);
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (refresh_cv_.wait_for(lock, interval, [this] {
+                    return stopping_.load(std::memory_order_acquire);
+                })) {
+                break;
+            }
+            lock.unlock();
+            RefreshActiveSessions();
+            lock.lock();
+        }
+    });
+}
+
+void RedisPresenceAndUnreadStore::RefreshActiveSessions() {
+    std::vector<std::pair<std::string, std::string>> snapshot;
+    {
+        std::lock_guard lock(sessions_mutex_);
+        snapshot.assign(active_sessions_.begin(), active_sessions_.end());
+    }
+    const auto ttl = std::to_string(config_.presence_ttl.count());
+    for (const auto& [principal_str, client_id] : snapshot) {
+        if (stopping_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto reply = Execute(
+            {
+                "EVAL",
+                kLuaRefreshSession,
+                "2",
+                "communication:presence:sessions:" + principal_str,
+                "communication:presence:" + principal_str,
+                client_id,
+                ttl,
+            },
+            true
+        );
+        if (reply && reply->integer == 0) {
+            std::lock_guard lock(sessions_mutex_);
+            active_sessions_.erase({principal_str, client_id});
+        }
+    }
 }
 
 void RedisPresenceAndUnreadStore::CloseLocked() noexcept {
@@ -457,9 +592,11 @@ RedisPresenceAndUnreadStore::CommandLocked(const std::vector<std::string>& args)
 }
 
 std::expected<RedisPresenceAndUnreadStore::RespValue, CommunicationError>
-RedisPresenceAndUnreadStore::Execute(const std::vector<std::string>& args) {
+RedisPresenceAndUnreadStore::Execute(const std::vector<std::string>& args, bool allow_retry) {
     std::lock_guard lock(mutex_);
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    const int max_attempts = allow_retry ? 2 : 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        const bool was_connected = connected_;
         if (!EnsureConnectedLocked()) {
             continue;
         }
@@ -468,6 +605,9 @@ RedisPresenceAndUnreadStore::Execute(const std::vector<std::string>& args) {
             return result;
         }
         CloseLocked();
+        if (!allow_retry && !was_connected) {
+            break;
+        }
     }
 
     if (metrics_) {
@@ -477,7 +617,7 @@ RedisPresenceAndUnreadStore::Execute(const std::vector<std::string>& args) {
 }
 
 bool RedisPresenceAndUnreadStore::Ping() {
-    const auto reply = Execute({"PING"});
+    const auto reply = Execute({"PING"}, true);
     return reply.has_value() && reply->kind == RespValue::Kind::kSimpleString &&
            reply->text == "PONG";
 }
@@ -487,15 +627,24 @@ std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::RecordSessi
     std::string_view client_id
 ) {
     const auto ttl = std::to_string(config_.presence_ttl.count());
-    const auto sessions_key = PresenceSessionsKey(principal);
-    if (const auto added = Execute({"SADD", sessions_key, std::string(client_id)}); !added) {
-        return std::unexpected(added.error());
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaConnect,
+            "2",
+            PresenceSessionsKey(principal),
+            PresenceKey(principal),
+            std::string(client_id),
+            ttl,
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
-    if (const auto expired = Execute({"EXPIRE", sessions_key, ttl}); !expired) {
-        return std::unexpected(expired.error());
-    }
-    if (const auto set = Execute({"SET", PresenceKey(principal), "1", "EX", ttl}); !set) {
-        return std::unexpected(set.error());
+    {
+        std::lock_guard lock(sessions_mutex_);
+        active_sessions_.emplace(principal.Value(), std::string(client_id));
     }
     return {};
 }
@@ -504,18 +653,25 @@ std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::RecordSessi
     const domain::PrincipalId& principal,
     std::string_view client_id
 ) {
-    const auto sessions_key = PresenceSessionsKey(principal);
-    if (const auto removed = Execute({"SREM", sessions_key, std::string(client_id)}); !removed) {
-        return std::unexpected(removed.error());
+    {
+        std::lock_guard lock(sessions_mutex_);
+        active_sessions_.erase({principal.Value(), std::string(client_id)});
     }
-    const auto remaining = Execute({"SCARD", sessions_key});
-    if (!remaining) {
-        return std::unexpected(remaining.error());
-    }
-    if (remaining->integer == 0) {
-        if (const auto deleted = Execute({"DEL", PresenceKey(principal)}); !deleted) {
-            return std::unexpected(deleted.error());
-        }
+    const auto ttl = std::to_string(config_.presence_ttl.count());
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaDisconnect,
+            "2",
+            PresenceSessionsKey(principal),
+            PresenceKey(principal),
+            std::string(client_id),
+            ttl,
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
     return {};
 }
@@ -524,17 +680,27 @@ std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::TouchPresen
     const domain::PrincipalId& principal
 ) {
     const auto ttl = std::to_string(config_.presence_ttl.count());
-    if (const auto set = Execute({"SET", PresenceKey(principal), "1", "EX", ttl}); !set) {
-        return std::unexpected(set.error());
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaTouchPresence,
+            "2",
+            PresenceSessionsKey(principal),
+            PresenceKey(principal),
+            ttl,
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
-    static_cast<void>(Execute({"EXPIRE", PresenceSessionsKey(principal), ttl}));
     return {};
 }
 
 std::expected<bool, CommunicationError> RedisPresenceAndUnreadStore::IsOnline(
     const domain::PrincipalId& principal
 ) {
-    const auto exists = Execute({"EXISTS", PresenceKey(principal)});
+    const auto exists = Execute({"EXISTS", PresenceKey(principal)}, true);
     if (!exists) {
         return std::unexpected(exists.error());
     }
@@ -543,28 +709,48 @@ std::expected<bool, CommunicationError> RedisPresenceAndUnreadStore::IsOnline(
 
 std::expected<std::int64_t, CommunicationError> RedisPresenceAndUnreadStore::IncrementUnread(
     const domain::PrincipalId& principal,
-    const domain::ConversationId& conversation
+    const domain::ConversationId& conversation,
+    std::int64_t message_sent_at_ms
 ) {
-    const auto key = UnreadKey(principal, conversation);
-    const auto count = Execute({"INCR", key});
-    if (!count) {
-        return std::unexpected(count.error());
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaIncrementUnread,
+            "2",
+            UnreadKey(principal, conversation),
+            UnreadMetaKey(principal, conversation),
+            std::to_string(message_sent_at_ms),
+            std::to_string(config_.unread_ttl.count()),
+        },
+        false
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
-    static_cast<void>(Execute({"EXPIRE", key, std::to_string(config_.unread_ttl.count())}));
-    return count->integer;
+    return reply->integer;
 }
 
 std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::SetUnread(
     const domain::PrincipalId& principal,
     const domain::ConversationId& conversation,
-    std::int64_t count
+    std::int64_t count,
+    std::int64_t watermark_ms
 ) {
-    const auto ttl = std::to_string(config_.unread_ttl.count());
-    const auto set = Execute(
-        {"SET", UnreadKey(principal, conversation), std::to_string(count), "EX", ttl}
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaSetUnread,
+            "2",
+            UnreadKey(principal, conversation),
+            UnreadMetaKey(principal, conversation),
+            std::to_string(count),
+            std::to_string(watermark_ms),
+            std::to_string(config_.unread_ttl.count()),
+        },
+        true
     );
-    if (!set) {
-        return std::unexpected(set.error());
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
     return {};
 }

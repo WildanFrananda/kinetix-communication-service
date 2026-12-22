@@ -46,6 +46,7 @@ TEST_F(ListConversationsTest, AsksOnlyForTheRequestersOwnConversationsWithUnread
                 .conversation = communication::testing::ConversationId("conv-1"),
                 .last_read_message = communication::testing::MessageId("msg-2"),
                 .unread_count = 4,
+                .watermark_ms = 1'700'000'000'000,
             }
         }));
     EXPECT_CALL(
@@ -61,7 +62,8 @@ TEST_F(ListConversationsTest, AsksOnlyForTheRequestersOwnConversationsWithUnread
         SetUnread(
             communication::testing::Principal("buyer"),
             communication::testing::ConversationId("conv-1"),
-            4
+            4,
+            1'700'000'000'000
         )
     )
         .WillOnce(Return(std::expected<void, domain::CommunicationError>{}));
@@ -77,6 +79,44 @@ TEST_F(ListConversationsTest, AsksOnlyForTheRequestersOwnConversationsWithUnread
     ASSERT_TRUE(listed->front().last_read_message.has_value());
     EXPECT_EQ(*listed->front().last_read_message, communication::testing::MessageId("msg-2"));
     EXPECT_TRUE(listed->front().counterpart_online);
+}
+
+TEST_F(ListConversationsTest, StopsRedisEnrichmentAfterFirstDependencyFailure) {
+    EXPECT_CALL(*conversations_, ListFor(_, _))
+        .WillOnce(Return(std::vector<domain::Conversation>{
+            communication::testing::Conversation("conv-1", "buyer", "merchant-1"),
+            communication::testing::Conversation("conv-2", "buyer", "merchant-2"),
+        }));
+    EXPECT_CALL(*read_states_, FindForPrincipal(_, _))
+        .WillOnce(Return(std::vector<ports::ConversationReadSnapshot>{
+            ports::ConversationReadSnapshot{
+                .conversation = communication::testing::ConversationId("conv-1"),
+                .last_read_message = std::nullopt,
+                .unread_count = 3,
+                .watermark_ms = 1'700'000'000'000,
+            },
+            ports::ConversationReadSnapshot{
+                .conversation = communication::testing::ConversationId("conv-2"),
+                .last_read_message = std::nullopt,
+                .unread_count = 1,
+                .watermark_ms = 1'700'000'000'000,
+            },
+        }));
+
+    EXPECT_CALL(*presence_unread_, GetUnread(_, _))
+        .Times(1)
+        .WillOnce(Return(std::unexpected(domain::CommunicationError::kDependencyUnavailable)));
+    EXPECT_CALL(*presence_unread_, SetUnread(_, _, _, _)).Times(0);
+    EXPECT_CALL(*presence_unread_, IsOnline(_)).Times(0);
+
+    const auto listed = Subject().Execute("buyer", 0);
+
+    ASSERT_TRUE(listed.has_value());
+    ASSERT_EQ(listed->size(), 2U);
+    EXPECT_EQ((*listed)[0].unread_count, 3);
+    EXPECT_FALSE((*listed)[0].counterpart_online);
+    EXPECT_EQ((*listed)[1].unread_count, 1);
+    EXPECT_FALSE((*listed)[1].counterpart_online);
 }
 
 TEST_F(ListConversationsTest, CapsThePage) {

@@ -72,7 +72,7 @@ class SendMessageTest : public ::testing::Test {
     void CacheWorks() {
         ON_CALL(*presence_unread_, TouchPresence(_))
             .WillByDefault(Return(std::expected<void, domain::CommunicationError>{}));
-        ON_CALL(*presence_unread_, IncrementUnread(_, _))
+        ON_CALL(*presence_unread_, IncrementUnread(_, _, _))
             .WillByDefault(Return(std::expected<std::int64_t, domain::CommunicationError>{1}));
     }
 };
@@ -89,7 +89,8 @@ TEST_F(SendMessageTest, StoresTheMessageUpdatesCounterpartUnreadAndSaysItWentOut
         *presence_unread_,
         IncrementUnread(
             communication::testing::Principal("merchant"),
-            communication::testing::ConversationId("conv-1")
+            communication::testing::ConversationId("conv-1"),
+            _
         )
     )
         .WillOnce(Return(std::expected<std::int64_t, domain::CommunicationError>{1}));
@@ -132,7 +133,7 @@ TEST_F(SendMessageTest, DuplicateClientMessageIdReturnsStoredMessageWithoutReinc
         communication::testing::Message("msg-original", "conv-1", "buyer", "cmsg-1", "hello");
     EXPECT_CALL(*messages_, Append(_))
         .WillOnce(Return(ports::AppendResult{.message = stored, .created = false}));
-    EXPECT_CALL(*presence_unread_, IncrementUnread(_, _)).Times(0);
+    EXPECT_CALL(*presence_unread_, IncrementUnread(_, _, _)).Times(0);
 
     const auto sent = Subject().Execute("buyer", "conv-1", "cmsg-1", "hello");
 
@@ -161,7 +162,7 @@ TEST_F(SendMessageTest, SucceedsEvenWhenRedisCacheIsUnavailable) {
     BroadcastWorks();
     ON_CALL(*presence_unread_, TouchPresence(_))
         .WillByDefault(Return(std::unexpected(domain::CommunicationError::kDependencyUnavailable)));
-    ON_CALL(*presence_unread_, IncrementUnread(_, _))
+    ON_CALL(*presence_unread_, IncrementUnread(_, _, _))
         .WillByDefault(Return(std::unexpected(domain::CommunicationError::kDependencyUnavailable)));
 
     const auto sent = Subject().Execute("buyer", "conv-1", "cmsg-1", "hello");
@@ -188,7 +189,7 @@ TEST_F(SendMessageTest, DoesNotBroadcastWhatItCouldNotStore) {
     ON_CALL(*messages_, Append(_))
         .WillByDefault(Return(std::unexpected(domain::CommunicationError::kDependencyUnavailable)));
     EXPECT_CALL(*broadcaster_, Publish(_, _)).Times(0);
-    EXPECT_CALL(*presence_unread_, IncrementUnread(_, _)).Times(0);
+    EXPECT_CALL(*presence_unread_, IncrementUnread(_, _, _)).Times(0);
 
     const auto refused = Subject().Execute("buyer", "conv-1", "cmsg-1", "hello");
 

@@ -42,12 +42,14 @@ std::expected<ports::ReadAdvanceResult, CommunicationError> PostgresReadStateRep
 
         const auto [affected, _] = connection.affectingStatement(
             "INSERT INTO conversation_read_states ("
-            "  conversation_id, principal_id, last_read_message_id, last_read_sent_at, updated_at"
-            ") VALUES (?, ?, ?, to_timestamp(? / 1000.0), to_timestamp(? / 1000.0)) "
+            "  conversation_id, principal_id, last_read_message_id, last_read_sent_at, updated_at, "
+            "  receipt_pending"
+            ") VALUES (?, ?, ?, to_timestamp(? / 1000.0), to_timestamp(? / 1000.0), TRUE) "
             "ON CONFLICT (conversation_id, principal_id) DO UPDATE SET "
             "  last_read_message_id = EXCLUDED.last_read_message_id, "
             "  last_read_sent_at = EXCLUDED.last_read_sent_at, "
-            "  updated_at = EXCLUDED.updated_at "
+            "  updated_at = EXCLUDED.updated_at, "
+            "  receipt_pending = TRUE "
             "WHERE (EXCLUDED.last_read_sent_at, EXCLUDED.last_read_message_id) "
             "  > (conversation_read_states.last_read_sent_at, "
             "     conversation_read_states.last_read_message_id)",
@@ -63,7 +65,8 @@ std::expected<ports::ReadAdvanceResult, CommunicationError> PostgresReadStateRep
         auto current = connection.select(
             "SELECT last_read_message_id, "
             "  (EXTRACT(EPOCH FROM last_read_sent_at) * 1000)::bigint AS last_read_sent_at_ms, "
-            "  (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint AS updated_at_ms "
+            "  (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint AS updated_at_ms, "
+            "  receipt_pending "
             "FROM conversation_read_states "
             "WHERE conversation_id = ? AND principal_id = ?",
             {sql::Bind(conversation.Value()), sql::Bind(reader.Value())}
@@ -87,6 +90,7 @@ std::expected<ports::ReadAdvanceResult, CommunicationError> PostgresReadStateRep
 
         const auto committed_sent_ms = sql::Integer(current, "last_read_sent_at_ms");
         const auto committed_updated_ms = sql::Integer(current, "updated_at_ms");
+        const bool receipt_pending = current.value(QStringLiteral("receipt_pending")).toBool();
 
         auto unread_rows = connection.select(
             "SELECT COUNT(*)::bigint AS unread_count "
@@ -117,7 +121,9 @@ std::expected<ports::ReadAdvanceResult, CommunicationError> PostgresReadStateRep
                 sql::TimeFromMillis(committed_updated_ms)
             ),
             .advanced = affected > 0,
+            .receipt_pending = receipt_pending,
             .unread_count = unread,
+            .last_read_sent_at_ms = committed_sent_ms,
         };
     } catch (const Orm::Exceptions::SqlError& e) {
         try {
@@ -126,6 +132,29 @@ std::expected<ports::ReadAdvanceResult, CommunicationError> PostgresReadStateRep
             sql::ReportUnavailable("rolling back read state", rollback_failed);
         }
         sql::ReportUnavailable("advancing read state", e);
+        return std::unexpected(CommunicationError::kDependencyUnavailable);
+    }
+}
+
+std::expected<void, CommunicationError> PostgresReadStateRepository::MarkReceiptPublished(
+    const domain::ConversationId& conversation,
+    const domain::PrincipalId& reader,
+    const domain::MessageId& message_id
+) {
+    try {
+        pool_->Connection().update(
+            "UPDATE conversation_read_states "
+            "SET receipt_pending = FALSE "
+            "WHERE conversation_id = ? AND principal_id = ? AND last_read_message_id = ?",
+            {
+                sql::Bind(conversation.Value()),
+                sql::Bind(reader.Value()),
+                sql::Bind(message_id.Value()),
+            }
+        );
+        return {};
+    } catch (const Orm::Exceptions::SqlError& e) {
+        sql::ReportUnavailable("marking read receipt published", e);
         return std::unexpected(CommunicationError::kDependencyUnavailable);
     }
 }
@@ -164,7 +193,14 @@ PostgresReadStateRepository::FindForPrincipal(
                 "        rs.last_read_message_id IS NULL "
                 "        OR (m.sent_at, m.id) > (rs.last_read_sent_at, rs.last_read_message_id)"
                 "      )"
-                "  ) AS unread_count "
+                "  ) AS unread_count, "
+                "  GREATEST("
+                "    COALESCE((EXTRACT(EPOCH FROM rs.last_read_sent_at) * 1000)::bigint, 0), "
+                "    COALESCE(("
+                "      SELECT (EXTRACT(EPOCH FROM MAX(m2.sent_at)) * 1000)::bigint "
+                "      FROM messages m2 WHERE m2.conversation_id = c.id"
+                "    ), 0)"
+                "  ) AS watermark_ms "
                 "FROM conversations c "
                 "LEFT JOIN conversation_read_states rs "
                 "  ON rs.conversation_id = c.id AND rs.principal_id = ? "
@@ -199,6 +235,7 @@ PostgresReadStateRepository::FindForPrincipal(
                 .conversation = *conv_id,
                 .last_read_message = std::move(last_read),
                 .unread_count = sql::Integer(rows, "unread_count"),
+                .watermark_ms = sql::Integer(rows, "watermark_ms"),
             });
         }
         return out;

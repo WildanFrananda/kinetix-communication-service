@@ -152,6 +152,8 @@ int main(int argc, char* argv[]) {
             metrics
         );
 
+    presence_unread->StartPresenceRefresher();
+
     auto directory = std::make_shared<communication::adapters::grpc::GrpcPrincipalDirectory>(
         identity,
         settings->identity_deadline
@@ -169,6 +171,7 @@ int main(int argc, char* argv[]) {
             metrics
         );
     static_cast<void>(authenticator->WarmUp());
+    authenticator->StartBackgroundRefresh();
 
     auto broadcaster = std::make_shared<communication::adapters::mqtt::MqttMessageBroadcaster>(
         communication::adapters::mqtt::MqttMessageBroadcaster::Settings{
@@ -218,8 +221,14 @@ int main(int argc, char* argv[]) {
         presence_unread
     );
 
-    auto workers =
-        std::make_shared<communication::adapters::http::RequestWorkers>(settings->worker_threads);
+    auto http_workers = std::make_shared<communication::adapters::http::RequestWorkers>(
+        settings->worker_threads,
+        communication::adapters::http::RequestWorkers::kDefaultMaxQueued
+    );
+    auto mqtt_workers = std::make_shared<communication::adapters::http::RequestWorkers>(
+        settings->worker_threads,
+        communication::adapters::http::RequestWorkers::kDefaultMaxQueued
+    );
 
     auto dispatcher = std::make_shared<communication::adapters::mqtt::MqttCommandDispatcher>(
         settings->mqtt_topic_prefix,
@@ -239,7 +248,7 @@ int main(int argc, char* argv[]) {
             .pki_directory = settings->pki_directory,
         },
         dispatcher,
-        workers,
+        mqtt_workers,
         metrics
     );
 
@@ -253,7 +262,7 @@ int main(int argc, char* argv[]) {
         open,
         list_messages,
         list_conversations,
-        workers
+        http_workers
     );
 
     auto health = std::make_shared<communication::adapters::http::HealthController>(
@@ -267,7 +276,7 @@ int main(int argc, char* argv[]) {
             };
         },
         metrics,
-        workers
+        http_workers
     );
 
     drogon::app()

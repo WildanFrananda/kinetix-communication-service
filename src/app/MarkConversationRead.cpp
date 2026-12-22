@@ -66,13 +66,26 @@ std::expected<MarkedRead, CommunicationError> MarkConversationRead::Execute(
     }
 
     static_cast<void>(presence_unread_->TouchPresence(*who));
-    static_cast<void>(presence_unread_->SetUnread(*who, thread.Id(), advanced->unread_count));
+    static_cast<void>(presence_unread_->SetUnread(
+        *who,
+        thread.Id(),
+        advanced->unread_count,
+        advanced->last_read_sent_at_ms
+    ));
 
     bool receipt_broadcast = false;
-    if (advanced->advanced) {
+    if (advanced->advanced || advanced->receipt_pending) {
         const auto published =
             broadcaster_->PublishReadReceipt(thread, advanced->state, advanced->unread_count);
-        receipt_broadcast = published.has_value();
+        if (!published) {
+            return std::unexpected(CommunicationError::kDependencyUnavailable);
+        }
+        receipt_broadcast = true;
+        static_cast<void>(read_states_->MarkReceiptPublished(
+            thread.Id(),
+            *who,
+            advanced->state.LastReadMessage()
+        ));
     }
 
     return MarkedRead{

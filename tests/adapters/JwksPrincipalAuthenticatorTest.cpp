@@ -285,5 +285,86 @@ TEST_F(JwksPrincipalAuthenticatorTest, RotatesKeyOnUnknownKidAndReturns503OnJwks
     EXPECT_FALSE(outage.IsReady());
 }
 
+TEST_F(JwksPrincipalAuthenticatorTest, SkipsMalformedNonStringKtyWithoutThrowing) {
+    Json::Value bad_jwk;
+    bad_jwk["kty"] = Json::Value(Json::objectValue);
+
+    Json::Value good_jwk;
+    good_jwk["kty"] = "RSA";
+    good_jwk["use"] = "sig";
+    good_jwk["alg"] = "RS256";
+    good_jwk["kid"] = "kid-1";
+    good_jwk["n"] = key1_.n_b64url;
+    good_jwk["e"] = key1_.e_b64url;
+
+    Json::Value root;
+    root["keys"].append(bad_jwk);
+    root["keys"].append(good_jwk);
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string jwks_payload = Json::writeString(writer, root);
+
+    JwksPrincipalAuthenticator auth(
+        BaseConfig(),
+        clock_,
+        metrics_,
+        [jwks_payload]() -> std::expected<std::string, CommunicationError> { return jwks_payload; }
+    );
+
+    ASSERT_TRUE(auth.WarmUp());
+    const auto result = auth.Authenticate(SignJwt(key1_, "RS256", "kid-1", ValidClaims()));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->Value(), "buyer-123");
+}
+
+TEST_F(JwksPrincipalAuthenticatorTest, BacksOffFailedScheduledRefreshAndPreserves503DuringThrottle) {
+    auto mutable_clock = std::make_shared<communication::testing::FixedClock>(kNoon);
+    auto cfg = BaseConfig();
+    cfg.refresh_interval = std::chrono::seconds(60);
+    cfg.min_forced_refresh_gap = std::chrono::seconds(10);
+
+    int fetch_count = 0;
+    bool fail_fetches = false;
+    JwksPrincipalAuthenticator auth(
+        cfg,
+        mutable_clock,
+        metrics_,
+        [&]() -> std::expected<std::string, CommunicationError> {
+            ++fetch_count;
+            if (fail_fetches) {
+                return std::unexpected(CommunicationError::kDependencyUnavailable);
+            }
+            return MakeJwks("kid-1", key1_);
+        }
+    );
+
+    ASSERT_TRUE(auth.WarmUp());
+    EXPECT_EQ(fetch_count, 1);
+
+    // Advance past min_forced_refresh_gap, then trigger unknown kid during JWKS outage -> must return
+    // 503 BOTH on first failed fetch AND within the subsequent throttle window.
+    mutable_clock->Advance(std::chrono::seconds(11));
+    fail_fetches = true;
+    const auto first_unknown = auth.Authenticate(SignJwt(key2_, "RS256", "kid-unknown", ValidClaims()));
+    ASSERT_FALSE(first_unknown.has_value());
+    EXPECT_EQ(first_unknown.error(), CommunicationError::kDependencyUnavailable);
+    EXPECT_EQ(fetch_count, 2);
+
+    const auto throttled_unknown = auth.Authenticate(SignJwt(key2_, "RS256", "kid-unknown", ValidClaims()));
+    ASSERT_FALSE(throttled_unknown.has_value());
+    EXPECT_EQ(throttled_unknown.error(), CommunicationError::kDependencyUnavailable);
+    EXPECT_EQ(fetch_count, 2);
+
+    // After refresh_interval expires while JWKS is down, scheduled refresh fails once and then backs off for known keys.
+    mutable_clock->Advance(std::chrono::seconds(65));
+    const auto known_first = auth.Authenticate(SignJwt(key1_, "RS256", "kid-1", ValidClaims()));
+    ASSERT_TRUE(known_first.has_value());
+    EXPECT_EQ(fetch_count, 3);
+
+    const auto known_during_backoff = auth.Authenticate(SignJwt(key1_, "RS256", "kid-1", ValidClaims()));
+    ASSERT_TRUE(known_during_backoff.has_value());
+    EXPECT_EQ(fetch_count, 3);
+}
+
 }  // namespace
 }  // namespace communication::adapters::auth

@@ -40,13 +40,15 @@ class IPresenceAndUnreadStore {
 
     [[nodiscard]] virtual std::expected<std::int64_t, domain::CommunicationError> IncrementUnread(
         const domain::PrincipalId& principal,
-        const domain::ConversationId& conversation
+        const domain::ConversationId& conversation,
+        std::int64_t message_sent_at_ms = 0
     ) = 0;
 
     [[nodiscard]] virtual std::expected<void, domain::CommunicationError> SetUnread(
         const domain::PrincipalId& principal,
         const domain::ConversationId& conversation,
-        std::int64_t count
+        std::int64_t count,
+        std::int64_t watermark_ms = 0
     ) = 0;
 
     [[nodiscard]] virtual std::expected<std::optional<std::int64_t>, domain::CommunicationError>
