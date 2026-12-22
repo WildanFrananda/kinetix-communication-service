@@ -24,7 +24,7 @@ class GrpcPrincipalDirectory final : public ports::IPrincipalDirectory {
     ) override;
 
   private:
-    std::unique_ptr<identity::v1::IdentityService::Stub> stub_;
+    std::unique_ptr<::identity::v1::IdentityService::Stub> stub_;
     std::chrono::milliseconds deadline_;
 };
 

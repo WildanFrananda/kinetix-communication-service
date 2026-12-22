@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+.contracts
+.env
+.env.*
+build
+build-*
+compile_commands.json
+*.log

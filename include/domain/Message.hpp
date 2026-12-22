@@ -3,29 +3,30 @@
 #include <chrono>
 #include <utility>
 
+#include "domain/ClientMessageId.hpp"
 #include "domain/ConversationId.hpp"
 #include "domain/MessageBody.hpp"
 #include "domain/MessageId.hpp"
 #include "domain/PrincipalId.hpp"
 
-using namespace std;
-
-using time_point = chrono::system_clock::time_point;
-
 namespace communication::domain {
 
 class Message {
   public:
+    using TimePoint = std::chrono::system_clock::time_point;
+
     Message(
         MessageId id,
         ConversationId conversation,
         PrincipalId sender,
+        ClientMessageId client_msg_id,
         MessageBody body,
-        time_point sent_at
-    ) : id_(move(id)),
-        conversation_(move(conversation)),
-        sender_(move(sender)),
-        body_(move(body)),
+        TimePoint sent_at
+    ) : id_(std::move(id)),
+        conversation_(std::move(conversation)),
+        sender_(std::move(sender)),
+        client_msg_id_(std::move(client_msg_id)),
+        body_(std::move(body)),
         sent_at_(sent_at) {}
 
     [[nodiscard]] const MessageId& Id() const noexcept {
@@ -40,11 +41,15 @@ class Message {
         return sender_;
     }
 
+    [[nodiscard]] const ClientMessageId& ClientId() const noexcept {
+        return client_msg_id_;
+    }
+
     [[nodiscard]] const MessageBody& Body() const noexcept {
         return body_;
     }
 
-    [[nodiscard]] time_point SentAt() const noexcept {
+    [[nodiscard]] TimePoint SentAt() const noexcept {
         return sent_at_;
     }
 
@@ -54,8 +59,9 @@ class Message {
     MessageId id_;
     ConversationId conversation_;
     PrincipalId sender_;
+    ClientMessageId client_msg_id_;
     MessageBody body_;
-    time_point sent_at_;
+    TimePoint sent_at_;
 };
 
 }  // namespace communication::domain

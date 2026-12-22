@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(kinetix-communication-service VERSION 0.1.0 LANGUAGES CXX)
+project(kinetix-communication-service VERSION 0.1.0 LANGUAGES C CXX)
 
 # C++23, not 20, for one reason: std::expected. Every fallible operation in this service returns
 # one, and the alternative — an out-parameter, an exception, or a hand-rolled Result — either
@@ -26,7 +26,8 @@ option(COMMUNICATION_WERROR "Treat warnings as errors (on in CI)" OFF)
 add_library(communication_warnings INTERFACE)
 target_compile_options(communication_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
-  -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+  -Wnon-virtual-dtor -Woverloaded-virtual -Wdouble-promotion
+  $<$<NOT:$<CXX_COMPILER_ID:GNU>>:-Wnull-dereference>
   $<$<BOOL:${COMMUNICATION_WERROR}>:-Werror>)
 
 
@@ -48,6 +49,7 @@ target_link_libraries(communication_domain INTERFACE communication_warnings)
 add_library(communication_app STATIC
   src/app/OpenConversation.cpp
   src/app/SendMessage.cpp
+  src/app/MarkConversationRead.cpp
   src/app/ListMessages.cpp
   src/app/ListConversations.cpp)
 target_include_directories(communication_app PUBLIC

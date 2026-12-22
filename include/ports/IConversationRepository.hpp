@@ -11,8 +11,6 @@
 #include "domain/OrderNumber.hpp"
 #include "domain/PrincipalId.hpp"
 
-using namespace std;
-
 namespace communication::ports {
 
 class IConversationRepository {
@@ -24,22 +22,22 @@ class IConversationRepository {
     IConversationRepository(IConversationRepository&&) = delete;
     IConversationRepository& operator=(IConversationRepository&&) = delete;
 
-    [[nodiscard]] virtual expected<void, domain::CommunicationError> Save(
+    [[nodiscard]] virtual std::expected<void, domain::CommunicationError> Save(
         const domain::Conversation& conversation
     ) = 0;
 
-    [[nodiscard]] virtual expected<optional<domain::Conversation>, domain::CommunicationError>
+    [[nodiscard]] virtual std::expected<std::optional<domain::Conversation>, domain::CommunicationError>
     FindById(const domain::ConversationId& id) = 0;
 
-    [[nodiscard]] virtual expected<optional<domain::Conversation>, domain::CommunicationError>
+    [[nodiscard]] virtual std::expected<std::optional<domain::Conversation>, domain::CommunicationError>
     FindBetween(
         const domain::PrincipalId& first,
         const domain::PrincipalId& second,
-        const optional<domain::OrderNumber>& about_order
+        const std::optional<domain::OrderNumber>& about_order
     ) = 0;
 
-    [[nodiscard]] virtual expected<vector<domain::Conversation>, domain::CommunicationError>
-    ListFor(const domain::PrincipalId& principal, size_t limit) = 0;
+    [[nodiscard]] virtual std::expected<std::vector<domain::Conversation>, domain::CommunicationError>
+    ListFor(const domain::PrincipalId& principal, std::size_t limit) = 0;
 
   protected:
     IConversationRepository() = default;

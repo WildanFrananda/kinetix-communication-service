@@ -1,14 +1,11 @@
 #include "adapters/persistence/PostgresConversationRepository.hpp"
 
 #include <QVariant>
-#include <chrono>
 #include <cstdint>
-#include <exception>
 #include <string>
 #include <utility>
 
 #include <orm/databaseconnection.hpp>
-#include <orm/db.hpp>
 #include <orm/exceptions/sqlerror.hpp>
 
 #include "domain/CommunicationError.hpp"
@@ -35,7 +32,8 @@ constexpr auto kColumns =
     const auto second = domain::PrincipalId::From(sql::Text(row, "second_principal"));
     if (!id || !first || !second) {
         sql::ReportCorruptRow(
-            "conversations", sql::Text(row, "id"),
+            "conversations",
+            sql::Text(row, "id"),
             "an identifier does not parse"
         );
         return std::unexpected(CommunicationError::kCorruptRecord);
@@ -67,19 +65,15 @@ constexpr auto kColumns =
 
 }  // namespace
 
-PostgresConversationRepository::PostgresConversationRepository(QString connection)
-    : connection_(std::move(connection)) {}
-
-Orm::DatabaseConnection& PostgresConversationRepository::Connection() const {
-    return Orm::DB::connection(connection_);
-}
+PostgresConversationRepository::PostgresConversationRepository(std::shared_ptr<DatabasePool> pool)
+    : pool_(std::move(pool)) {}
 
 std::expected<void, CommunicationError> PostgresConversationRepository::Save(
     const Conversation& conversation
 ) {
     const auto started = sql::Millis(conversation.StartedAt());
     try {
-        const auto [affected, _] = Connection().affectingStatement(
+        const auto [affected, _] = pool_->Connection().affectingStatement(
             "INSERT INTO conversations "
             "(id, first_principal, second_principal, about_order, started_at, last_message_at) "
             "VALUES (?, ?, ?, NULLIF(?, ''), to_timestamp(? / 1000.0), to_timestamp(? / 1000.0)) "
@@ -88,11 +82,13 @@ std::expected<void, CommunicationError> PostgresConversationRepository::Save(
                 sql::Bind(conversation.Id().Value()),
                 sql::Bind(conversation.First().Value()),
                 sql::Bind(conversation.Second().Value()),
-                sql::Bind(conversation.AboutOrder().has_value()
-                    ? conversation.AboutOrder()->Value()
-                    : std::string()
+                sql::Bind(
+                    conversation.AboutOrder().has_value()
+                        ? conversation.AboutOrder()->Value()
+                        : std::string()
                 ),
-                sql::Bind(started), sql::Bind(started),
+                sql::Bind(started),
+                sql::Bind(started),
             }
         );
 
@@ -106,11 +102,10 @@ std::expected<void, CommunicationError> PostgresConversationRepository::Save(
     }
 }
 
-std::expected<std::optional<Conversation>, CommunicationError> PostgresConversationRepository::FindById(
-    const domain::ConversationId& id
-) {
+std::expected<std::optional<Conversation>, CommunicationError>
+PostgresConversationRepository::FindById(const domain::ConversationId& id) {
     try {
-        auto rows = Connection().select(
+        auto rows = pool_->Connection().select(
             QString("SELECT %1 FROM conversations WHERE id = ?").arg(QLatin1String(kColumns)),
             {sql::Bind(id.Value())}
         );
@@ -128,7 +123,8 @@ std::expected<std::optional<Conversation>, CommunicationError> PostgresConversat
     }
 }
 
-std::expected<std::optional<Conversation>, CommunicationError> PostgresConversationRepository::FindBetween(
+std::expected<std::optional<Conversation>, CommunicationError>
+PostgresConversationRepository::FindBetween(
     const domain::PrincipalId& first,
     const domain::PrincipalId& second,
     const std::optional<domain::OrderNumber>& about_order
@@ -136,15 +132,19 @@ std::expected<std::optional<Conversation>, CommunicationError> PostgresConversat
     const auto left = sql::Bind(first.Value());
     const auto right = sql::Bind(second.Value());
     try {
-        auto rows = Connection().select(
+        auto rows = pool_->Connection().select(
             QString(
                 "SELECT %1 FROM conversations WHERE "
                 "LEAST(first_principal, second_principal) = LEAST(?, ?) AND "
                 "GREATEST(first_principal, second_principal) = GREATEST(?, ?) AND "
                 "COALESCE(about_order, '') = ?"
-            ).arg(QLatin1String(kColumns)),
+            )
+                .arg(QLatin1String(kColumns)),
             {
-                left, right, left, right,
+                left,
+                right,
+                left,
+                right,
                 sql::Bind(about_order.has_value() ? about_order->Value() : std::string()),
             }
         );
@@ -163,17 +163,16 @@ std::expected<std::optional<Conversation>, CommunicationError> PostgresConversat
     }
 }
 
-std::expected<std::vector<Conversation>, CommunicationError> PostgresConversationRepository::ListFor(
-    const domain::PrincipalId& principal,
-    std::size_t limit
-) {
+std::expected<std::vector<Conversation>, CommunicationError>
+PostgresConversationRepository::ListFor(const domain::PrincipalId& principal, std::size_t limit) {
     const auto who = sql::Bind(principal.Value());
     try {
-        auto rows = Connection().select(
+        auto rows = pool_->Connection().select(
             QString(
                 "SELECT %1 FROM conversations WHERE first_principal = ? OR second_principal = ? "
                 "ORDER BY last_message_at DESC, id DESC LIMIT ?"
-            ).arg(QLatin1String(kColumns)),
+            )
+                .arg(QLatin1String(kColumns)),
             {who, who, sql::Bind(static_cast<std::int64_t>(limit))}
         );
 

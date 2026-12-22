@@ -42,8 +42,7 @@ class ListMessagesTest : public ::testing::Test {
 TEST_F(ListMessagesTest, ReturnsThePageForAParticipant) {
     ConversationExists();
     const std::vector<domain::Message> page{
-        domain::Message(communication::testing::MessageId("msg-1"), communication::testing::ConversationId("conv-1"),
-                        communication::testing::Principal("buyer"), communication::testing::Body("hello"), kNoon)};
+        communication::testing::Message("msg-1", "conv-1", "buyer", "cmsg-1", "hello", kNoon)};
     EXPECT_CALL(*messages_, ListIn(communication::testing::ConversationId("conv-1"), Eq(std::nullopt),
                                    ListMessages::kDefaultPage))
         .WillOnce(Return(page));

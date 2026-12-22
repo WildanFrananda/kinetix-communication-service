@@ -4,24 +4,21 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "domain/Text.hpp"
-
-using namespace std;
 
 namespace communication::domain {
 
 class ConversationId {
   public:
-    static constexpr size_t kMaxLength = 64;
+    static constexpr std::size_t kMaxLength = 64;
 
     [[nodiscard]] static std::optional<ConversationId> From(std::string_view raw) {
         auto trimmed = text::Trim(raw);
-
         if (trimmed.empty() || trimmed.size() > kMaxLength || !text::IsPrintable(trimmed)) {
             return std::nullopt;
         }
-
         return ConversationId(std::move(trimmed));
     }
 

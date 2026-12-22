@@ -14,14 +14,15 @@ using domain::CommunicationError;
 GrpcPrincipalDirectory::GrpcPrincipalDirectory(
     std::shared_ptr<::grpc::Channel> channel,
     std::chrono::milliseconds deadline
-) : stub_(identity::v1::IdentityService::NewStub(std::move(channel))), deadline_(deadline) {}
+) : stub_(::identity::v1::IdentityService::NewStub(std::move(channel))), deadline_(deadline) {}
 
 std::expected<bool, CommunicationError> GrpcPrincipalDirectory::Exists(
-    const domain::PrincipalId& principal) {
-    identity::v1::GetPrincipalRequest request;
+    const domain::PrincipalId& principal
+) {
+    ::identity::v1::GetPrincipalRequest request;
     request.set_principal_id(principal.Value());
 
-    identity::v1::GetPrincipalResponse response;
+    ::identity::v1::GetPrincipalResponse response;
     ::grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + deadline_);
 
@@ -35,8 +36,8 @@ std::expected<bool, CommunicationError> GrpcPrincipalDirectory::Exists(
         return false;
     }
 
-    LOG_ERROR << "identity could not answer whether a principal exists: " << status.error_code() << " " << status.error_message();
-
+    LOG_ERROR << "identity could not answer whether a principal exists: " << status.error_code()
+              << " " << status.error_message();
     return std::unexpected(CommunicationError::kDependencyUnavailable);
 }
 
