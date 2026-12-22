@@ -4,40 +4,38 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "domain/Text.hpp"
-
-using namespace std;
 
 namespace communication::domain {
 
 class MessageBody {
   public:
-    static constexpr size_t kMaxLength = 4000;
+    static constexpr std::size_t kMaxLength = 4000;
 
-    [[nodiscard]] static optional<MessageBody> From(string_view raw) {
+    [[nodiscard]] static std::optional<MessageBody> From(std::string_view raw) {
         auto trimmed = text::Trim(raw);
         if (
             trimmed.empty() ||
             trimmed.size() > kMaxLength ||
             !text::IsPrintableWithLayout(trimmed)
         ) {
-            return nullopt;
+            return std::nullopt;
         }
-
-        return MessageBody(move(trimmed));
+        return MessageBody(std::move(trimmed));
     }
 
-    [[nodiscard]] const string& Value() const noexcept {
+    [[nodiscard]] const std::string& Value() const noexcept {
         return value_;
     }
 
     [[nodiscard]] bool operator==(const MessageBody& other) const noexcept = default;
 
   private:
-    explicit MessageBody(string value) : value_(move(value)) {}
+    explicit MessageBody(std::string value) : value_(std::move(value)) {}
 
-    string value_;
+    std::string value_;
 };
 
 }  // namespace communication::domain

@@ -12,6 +12,11 @@
 
 namespace communication::ports {
 
+struct AppendResult {
+    domain::Message message;
+    bool created;
+};
+
 class IMessageRepository {
   public:
     virtual ~IMessageRepository() = default;
@@ -21,8 +26,14 @@ class IMessageRepository {
     IMessageRepository(IMessageRepository&&) = delete;
     IMessageRepository& operator=(IMessageRepository&&) = delete;
 
-    [[nodiscard]] virtual std::expected<void, domain::CommunicationError> Append(
+    [[nodiscard]] virtual std::expected<AppendResult, domain::CommunicationError> Append(
         const domain::Message& message
+    ) = 0;
+
+    [[nodiscard]] virtual std::expected<std::optional<domain::Message>, domain::CommunicationError>
+    FindInConversation(
+        const domain::ConversationId& conversation,
+        const domain::MessageId& message_id
     ) = 0;
 
     [[nodiscard]] virtual std::expected<std::vector<domain::Message>, domain::CommunicationError> ListIn(

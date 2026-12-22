@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, development]
+
+jobs:
+  domain-unit:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler:
+          - { cc: gcc-13, cxx: g++-13 }
+          - { cc: clang-18, cxx: clang++-18 }
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ${{ matrix.compiler.cc }} ${{ matrix.compiler.cxx }}
+
+      - name: Configure and test domain & application layers
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCOMMUNICATION_BUILD_ADAPTERS=OFF \
+            -DCOMMUNICATION_BUILD_TESTS=ON \
+            -DCOMMUNICATION_WERROR=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+  adapters-and-integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-ephemeral-not-a-deployed-credential
+          POSTGRES_DB: kinetix_communication_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U ci"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd="valkey-cli ping"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Linux C++ adapter dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git openssl \
+            qt6-base-dev libqt6sql6-psql libgrpc++-dev libprotobuf-dev \
+            protobuf-compiler protobuf-compiler-grpc libboost-dev \
+            libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev libbrotli-dev libc-ares-dev
+
+      - name: Build and install Drogon
+        run: |
+          git clone --depth 1 --branch v1.9.11 --recurse-submodules \
+            https://github.com/drogonframework/drogon.git /tmp/drogon
+          cmake -S /tmp/drogon -B /tmp/drogon-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_EXAMPLES=OFF -DBUILD_ORM=OFF -DBUILD_CTL=OFF \
+            -DBUILD_TESTING=OFF -DBUILD_REDIS=OFF -DBUILD_SQLITE=OFF \
+            -DBUILD_POSTGRESQL=OFF -DBUILD_MYSQL=OFF
+          cmake --build /tmp/drogon-build --parallel
+          sudo cmake --install /tmp/drogon-build
+          sudo ldconfig
+
+      - name: Fetch pinned wire contracts
+        run: sh bin/sync-contracts
+
+      - name: Build full service and adapter tests with -Werror
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCOMMUNICATION_BUILD_ADAPTERS=ON \
+            -DCOMMUNICATION_BUILD_TESTS=ON \
+            -DCOMMUNICATION_WERROR=ON
+          cmake --build build-ci --parallel
+          ./build-ci/tests/communication_unit_tests
+          ./build-ci/tests/communication_adapter_tests
+
+      - name: Verify SQL migrator against PostgreSQL
+        env:
+          COMMUNICATION_DATABASE_URL: postgres://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_communication_test?sslmode=disable
+          COMMUNICATION_MIGRATIONS_DIR: ${{ github.workspace }}/migrations
+        run: |
+          ./build-ci/src/adapters/kinetix-communication-service --migrate
+          ./build-ci/src/adapters/kinetix-communication-service --migrate

@@ -1,34 +1,47 @@
 #include "adapters/http/CommunicationController.hpp"
 
+#include <cctype>
 #include <cstddef>
 #include <string_view>
 #include <utility>
 
-#include <json/json.h>
+#include "communication/v1/chat.pb.h"
 
 #include "adapters/http/HttpStatus.hpp"
-#include "adapters/wire/Json.hpp"
+#include "adapters/wire/ChatWire.hpp"
 
 namespace communication::adapters::http {
 namespace {
 
 using domain::CommunicationError;
 
-[[nodiscard]] drogon::HttpResponsePtr Failure(CommunicationError error) {
-    Json::Value body;
-    body["error"] = std::string(domain::Describe(error));
-    auto response = drogon::HttpResponse::newHttpJsonResponse(body);
-    response->setStatusCode(HttpStatusFor(error));
+[[nodiscard]] drogon::HttpResponsePtr JsonResponse(
+    std::string body,
+    drogon::HttpStatusCode code
+) {
+    auto response = drogon::HttpResponse::newHttpResponse();
+    response->setStatusCode(code);
+    response->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+    response->setBody(std::move(body));
     return response;
 }
 
-[[nodiscard]] drogon::HttpResponsePtr Success(
-    const Json::Value& body,
+[[nodiscard]] drogon::HttpResponsePtr Failure(CommunicationError error) {
+    const auto external_error = error == CommunicationError::kNotAParticipant
+                                    ? CommunicationError::kConversationNotFound
+                                    : error;
+    return JsonResponse(wire::ErrorJson(external_error), HttpStatusFor(error));
+}
+
+[[nodiscard]] drogon::HttpResponsePtr ProtoSuccess(
+    const google::protobuf::Message& payload,
     drogon::HttpStatusCode code
 ) {
-    auto response = drogon::HttpResponse::newHttpJsonResponse(body);
-    response->setStatusCode(code);
-    return response;
+    auto encoded = wire::ToProtoJson(payload);
+    if (!encoded) {
+        return Failure(encoded.error());
+    }
+    return JsonResponse(std::move(*encoded), code);
 }
 
 [[nodiscard]] std::string BearerToken(const drogon::HttpRequestPtr& request) {
@@ -48,14 +61,6 @@ using domain::CommunicationError;
     return header.substr(kScheme.size());
 }
 
-[[nodiscard]] std::string Field(const std::shared_ptr<Json::Value>& body, const char* name) {
-    if (!body || !body->isMember(name) || !(*body)[name].isString()) {
-        return {};
-    }
-
-    return (*body)[name].asString();
-}
-
 [[nodiscard]] std::size_t Limit(const drogon::HttpRequestPtr& request) {
     const std::string raw = request->getParameter("limit");
     if (raw.empty()) {
@@ -64,7 +69,6 @@ using domain::CommunicationError;
 
     try {
         const long long asked = std::stoll(raw);
-
         return asked <= 0 ? 0 : static_cast<std::size_t>(asked);
     } catch (const std::exception&) {
         return 0;
@@ -76,44 +80,48 @@ using domain::CommunicationError;
 CommunicationController::CommunicationController(
     std::shared_ptr<ports::IPrincipalAuthenticator> authenticator,
     std::shared_ptr<app::OpenConversation> open,
-    std::shared_ptr<app::SendMessage> send,
     std::shared_ptr<app::ListMessages> messages,
     std::shared_ptr<app::ListConversations> conversations,
     std::shared_ptr<RequestWorkers> workers
 ) : authenticator_(std::move(authenticator)),
-      open_(std::move(open)),
-      send_(std::move(send)),
-      messages_(std::move(messages)),
-      conversations_(std::move(conversations)),
-      workers_(std::move(workers)) {}
+    open_(std::move(open)),
+    messages_(std::move(messages)),
+    conversations_(std::move(conversations)),
+    workers_(std::move(workers)) {}
 
 void CommunicationController::OpenConversation(
     const drogon::HttpRequestPtr& request,
     std::function<void(const drogon::HttpResponsePtr&)>&& respond
 ) {
     const std::string token = BearerToken(request);
-    const auto body = request->getJsonObject();
+    std::string raw_body(request->body());
 
-    if (!workers_->Submit([this, token, body, respond = std::move(respond)] {
-        const auto caller = authenticator_->Authenticate(token);
-        if (!caller) {
-            respond(Failure(caller.error()));
-            return;
-        }
+    if (!workers_->Submit([this, token, raw_body = std::move(raw_body), respond = std::move(respond)] {
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error()));
+                return;
+            }
 
-        const auto opened = open_->Execute(
-            caller->Value(), Field(body, "counterpart"),
-            Field(body, "order_number")
-        );
+            const auto parsed = wire::ParseOpenConversationJson(raw_body);
+            if (!parsed) {
+                respond(Failure(parsed.error()));
+                return;
+            }
 
-        if (!opened) {
-            respond(Failure(opened.error()));
+            const std::string order =
+                parsed->has_order_number() ? parsed->order_number() : std::string();
 
-            return;
-        }
+            const auto opened = open_->Execute(caller->Value(), parsed->counterpart(), order);
+            if (!opened) {
+                respond(Failure(opened.error()));
+                return;
+            }
 
-        respond(Success(wire::ToJson(*opened, *caller), drogon::k200OK));
-    })) {
+            ::communication::v1::OpenConversationResponse response;
+            *response.mutable_conversation() = wire::ToProto(*opened, *caller);
+            respond(ProtoSuccess(response, drogon::k200OK));
+        })) {
         respond(Failure(CommunicationError::kDependencyUnavailable));
     }
 }
@@ -126,56 +134,24 @@ void CommunicationController::ListConversations(
     const std::size_t limit = Limit(request);
 
     if (!workers_->Submit([this, token, limit, respond = std::move(respond)] {
-        const auto caller = authenticator_->Authenticate(token);
-        if (!caller) {
-            respond(Failure(caller.error()));
-            return;
-        }
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error()));
+                return;
+            }
 
-        const auto listed = conversations_->Execute(caller->Value(), limit);
-        if (!listed) {
-            respond(Failure(listed.error()));
-            return;
-        }
+            const auto listed = conversations_->Execute(caller->Value(), limit);
+            if (!listed) {
+                respond(Failure(listed.error()));
+                return;
+            }
 
-        Json::Value out(Json::arrayValue);
-        for (const auto& conversation : *listed) {
-            out.append(wire::ToJson(conversation, *caller));
-        }
-        Json::Value body;
-        body["conversations"] = out;
-        respond(Success(body, drogon::k200OK));
-    })) {
-        respond(Failure(CommunicationError::kDependencyUnavailable));
-    }
-}
-
-void CommunicationController::SendMessage(
-    const drogon::HttpRequestPtr& request,
-    std::function<void(const drogon::HttpResponsePtr&)>&& respond,
-    std::string conversation
-) {
-    const std::string token = BearerToken(request);
-    const auto body = request->getJsonObject();
-
-    if (!workers_->Submit([this, token, body, conversation = std::move(conversation), respond = std::move(respond)] {
-        const auto caller = authenticator_->Authenticate(token);
-        if (!caller) {
-            respond(Failure(caller.error()));
-            return;
-        }
-
-        const auto sent = send_->Execute(caller->Value(), conversation, Field(body, "body"));
-        if (!sent) {
-            respond(Failure(sent.error()));
-            return;
-        }
-
-        Json::Value out = wire::ToJson(sent->message);
-
-        out["delivered_live"] = sent->broadcast;
-        respond(Success(out, drogon::k201Created));
-    })) {
+            ::communication::v1::ListConversationsResponse response;
+            for (const auto& view : *listed) {
+                *response.add_conversations() = wire::ToProto(view, *caller);
+            }
+            respond(ProtoSuccess(response, drogon::k200OK));
+        })) {
         respond(Failure(CommunicationError::kDependencyUnavailable));
     }
 }
@@ -189,31 +165,33 @@ void CommunicationController::ListMessages(
     const std::string before = request->getParameter("before");
     const std::size_t limit = Limit(request);
 
-    if (!workers_->Submit([this, token, before, limit, conversation = std::move(conversation), respond = std::move(respond)] {
-        const auto caller = authenticator_->Authenticate(token);
-        if (!caller) {
-            respond(Failure(caller.error()));
-            return;
-        }
+    if (!workers_->Submit([this,
+                           token,
+                           before,
+                           limit,
+                           conversation = std::move(conversation),
+                           respond = std::move(respond)] {
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error()));
+                return;
+            }
 
-        const auto listed = messages_->Execute(caller->Value(), conversation, before, limit);
-        if (!listed) {
-            respond(Failure(listed.error()));
-            return;
-        }
+            const auto listed = messages_->Execute(caller->Value(), conversation, before, limit);
+            if (!listed) {
+                respond(Failure(listed.error()));
+                return;
+            }
 
-        Json::Value out(Json::arrayValue);
-        for (const auto& message : *listed) {
-            out.append(wire::ToJson(message));
-        }
-        Json::Value body;
-        body["messages"] = out;
-
-        body["next_before"] = listed->empty()
-            ? Json::Value::nullSingleton()
-            : Json::Value(listed->front().Id().Value());
-        respond(Success(body, drogon::k200OK));
-    })) {
+            ::communication::v1::ListMessagesResponse response;
+            for (const auto& message : *listed) {
+                *response.add_messages() = wire::ToProto(message);
+            }
+            if (!listed->empty()) {
+                response.set_next_before(listed->front().Id().Value());
+            }
+            respond(ProtoSuccess(response, drogon::k200OK));
+        })) {
         respond(Failure(CommunicationError::kDependencyUnavailable));
     }
 }

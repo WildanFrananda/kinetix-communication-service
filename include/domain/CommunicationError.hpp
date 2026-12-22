@@ -3,23 +3,22 @@
 #include <cstdint>
 #include <string_view>
 
-using namespace std;
-
 namespace communication::domain {
 
-enum class CommunicationError : uint8_t {
+enum class CommunicationError : std::uint8_t {
     kMalformedInput,
     kNotAuthenticated,
     kConversationNotFound,
     kNotAParticipant,
     kConversationWithSelf,
     kUnknownPrincipal,
+    kMessageNotFound,
     kDependencyUnavailable,
     kConversationAlreadyExists,
     kCorruptRecord,
 };
 
-[[nodiscard]] constexpr string_view Describe(CommunicationError error) noexcept {
+[[nodiscard]] constexpr std::string_view Describe(CommunicationError error) noexcept {
     switch (error) {
         case CommunicationError::kMalformedInput:
             return "malformed_input";
@@ -33,6 +32,8 @@ enum class CommunicationError : uint8_t {
             return "conversation_with_self";
         case CommunicationError::kUnknownPrincipal:
             return "unknown_principal";
+        case CommunicationError::kMessageNotFound:
+            return "message_not_found";
         case CommunicationError::kDependencyUnavailable:
             return "dependency_unavailable";
         case CommunicationError::kConversationAlreadyExists:

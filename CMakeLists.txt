@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(kinetix-communication-service VERSION 0.1.0 LANGUAGES CXX)
+project(kinetix-communication-service VERSION 0.1.0 LANGUAGES C CXX)
 
 # C++23, not 20, for one reason: std::expected. Every fallible operation in this service returns
 # one, and the alternative — an out-parameter, an exception, or a hand-rolled Result — either
@@ -48,6 +48,7 @@ target_link_libraries(communication_domain INTERFACE communication_warnings)
 add_library(communication_app STATIC
   src/app/OpenConversation.cpp
   src/app/SendMessage.cpp
+  src/app/MarkConversationRead.cpp
   src/app/ListMessages.cpp
   src/app/ListConversations.cpp)
 target_include_directories(communication_app PUBLIC

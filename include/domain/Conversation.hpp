@@ -11,30 +11,28 @@
 #include "domain/OrderNumber.hpp"
 #include "domain/PrincipalId.hpp"
 
-using namespace std;
-
-using time_point = chrono::system_clock::time_point;
-
 namespace communication::domain {
 
 class Conversation {
   public:
-    [[nodiscard]] static expected<Conversation, CommunicationError> Between(
+    using TimePoint = std::chrono::system_clock::time_point;
+
+    [[nodiscard]] static std::expected<Conversation, CommunicationError> Between(
         ConversationId id,
         PrincipalId first,
         PrincipalId second,
-        optional<OrderNumber> about_order,
-        time_point started_at
+        std::optional<OrderNumber> about_order,
+        TimePoint started_at
     ) {
         if (first == second) {
-            return unexpected(CommunicationError::kConversationWithSelf);
+            return std::unexpected(CommunicationError::kConversationWithSelf);
         }
 
         return Conversation(
-            move(id),
-            move(first),
-            move(second),
-            move(about_order),
+            std::move(id),
+            std::move(first),
+            std::move(second),
+            std::move(about_order),
             started_at
         );
     }
@@ -51,11 +49,11 @@ class Conversation {
         return second_;
     }
 
-    [[nodiscard]] const optional<OrderNumber>& AboutOrder() const noexcept {
+    [[nodiscard]] const std::optional<OrderNumber>& AboutOrder() const noexcept {
         return about_order_;
     }
 
-    [[nodiscard]] time_point StartedAt() const noexcept {
+    [[nodiscard]] TimePoint StartedAt() const noexcept {
         return started_at_;
     }
 
@@ -63,26 +61,23 @@ class Conversation {
         return principal == first_ || principal == second_;
     }
 
-    [[nodiscard]] optional<PrincipalId> CounterpartOf(const PrincipalId& principal) const {
+    [[nodiscard]] std::optional<PrincipalId> CounterpartOf(const PrincipalId& principal) const {
         if (principal == first_) {
             return second_;
         }
-
         if (principal == second_) {
             return first_;
         }
-
-        return nullopt;
+        return std::nullopt;
     }
 
-    [[nodiscard]] static array<PrincipalId, 2> InCanonicalOrder(
+    [[nodiscard]] static std::array<PrincipalId, 2> InCanonicalOrder(
         const PrincipalId& first,
         const PrincipalId& second
     ) {
         if (first.Value() <= second.Value()) {
             return {first, second};
         }
-
         return {second, first};
     }
 
@@ -91,19 +86,19 @@ class Conversation {
         ConversationId id,
         PrincipalId first,
         PrincipalId second,
-        optional<OrderNumber> about_order,
-        time_point started_at
-    ) : id_(move(id)),
-        first_(move(first)),
-        second_(move(second)),
-        about_order_(move(about_order)),
+        std::optional<OrderNumber> about_order,
+        TimePoint started_at
+    ) : id_(std::move(id)),
+        first_(std::move(first)),
+        second_(std::move(second)),
+        about_order_(std::move(about_order)),
         started_at_(started_at) {}
 
     ConversationId id_;
     PrincipalId first_;
     PrincipalId second_;
-    optional<OrderNumber> about_order_;
-    time_point started_at_;
+    std::optional<OrderNumber> about_order_;
+    TimePoint started_at_;
 };
 
 }  // namespace communication::domain
