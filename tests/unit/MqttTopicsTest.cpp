@@ -17,6 +17,20 @@ TEST(MqttTopicsTest, ParsesOutboxAndReadTopicsStrictly) {
     ASSERT_TRUE(read.has_value());
     EXPECT_EQ(read->kind, InboundTopicKind::kRead);
     EXPECT_EQ(read->identifier, "buyer-1");
+
+    const auto call =
+        ParseInboundTopic("kinetix/communication", "kinetix/communication/principals/buyer-1/call");
+    ASSERT_TRUE(call.has_value());
+    EXPECT_EQ(call->kind, InboundTopicKind::kCall);
+    EXPECT_EQ(call->identifier, "buyer-1");
+    EXPECT_EQ(
+        SharedCallFilter("kinetix/communication"),
+        "$share/communication/kinetix/communication/principals/+/call"
+    );
+    EXPECT_EQ(
+        CallsTopic("kinetix/communication", *domain::PrincipalId::From("buyer-1")),
+        "kinetix/communication/principals/buyer-1/calls"
+    );
 }
 
 TEST(MqttTopicsTest, RejectsWildcardsExtraSegmentsAndWrongPrefix) {

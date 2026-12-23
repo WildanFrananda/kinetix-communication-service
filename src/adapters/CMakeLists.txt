@@ -54,29 +54,51 @@ set(CONTRACTS_DIR ${CMAKE_SOURCE_DIR}/.contracts/spoken CACHE PATH
 set(GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/contracts)
 
 if(NOT EXISTS ${CONTRACTS_DIR}/identity/v1/identity.proto
+   OR NOT EXISTS ${CONTRACTS_DIR}/order/v1/order.proto
+   OR NOT EXISTS ${CONTRACTS_DIR}/fleet/v1/fleet.proto
+   OR NOT EXISTS ${CONTRACTS_DIR}/notification/v1/notification.proto
+   OR NOT EXISTS ${CONTRACTS_DIR}/communication/v1/call.proto
    OR NOT EXISTS ${CONTRACTS_DIR}/communication/v1/chat.proto)
   message(FATAL_ERROR
-    "${CONTRACTS_DIR} is missing required .proto files (identity/v1/identity.proto and "
-    "communication/v1/chat.proto). Run bin/sync-contracts or pass -DCONTRACTS_DIR=... before configuring.")
+    "${CONTRACTS_DIR} is missing required .proto files. "
+    "Run bin/sync-contracts or pass -DCONTRACTS_DIR=... before configuring.")
 endif()
 
 set(GRPC_PROTO_FILES
   ${CONTRACTS_DIR}/common/v1/common.proto
-  ${CONTRACTS_DIR}/identity/v1/identity.proto)
+  ${CONTRACTS_DIR}/identity/v1/identity.proto
+  ${CONTRACTS_DIR}/order/v1/order.proto
+  ${CONTRACTS_DIR}/fleet/v1/fleet.proto
+  ${CONTRACTS_DIR}/notification/v1/notification.proto)
 
-set(CHAT_PROTO_FILE
+set(CHAT_PROTO_FILES
+  ${CONTRACTS_DIR}/communication/v1/call.proto
   ${CONTRACTS_DIR}/communication/v1/chat.proto)
 
 set(GENERATED_SOURCES
   ${GENERATED_DIR}/common/v1/common.pb.cc
   ${GENERATED_DIR}/identity/v1/identity.pb.cc
   ${GENERATED_DIR}/identity/v1/identity.grpc.pb.cc
+  ${GENERATED_DIR}/order/v1/order.pb.cc
+  ${GENERATED_DIR}/order/v1/order.grpc.pb.cc
+  ${GENERATED_DIR}/fleet/v1/fleet.pb.cc
+  ${GENERATED_DIR}/fleet/v1/fleet.grpc.pb.cc
+  ${GENERATED_DIR}/notification/v1/notification.pb.cc
+  ${GENERATED_DIR}/notification/v1/notification.grpc.pb.cc
+  ${GENERATED_DIR}/communication/v1/call.pb.cc
   ${GENERATED_DIR}/communication/v1/chat.pb.cc)
 
 set(GENERATED_HEADERS
   ${GENERATED_DIR}/common/v1/common.pb.h
   ${GENERATED_DIR}/identity/v1/identity.pb.h
   ${GENERATED_DIR}/identity/v1/identity.grpc.pb.h
+  ${GENERATED_DIR}/order/v1/order.pb.h
+  ${GENERATED_DIR}/order/v1/order.grpc.pb.h
+  ${GENERATED_DIR}/fleet/v1/fleet.pb.h
+  ${GENERATED_DIR}/fleet/v1/fleet.grpc.pb.h
+  ${GENERATED_DIR}/notification/v1/notification.pb.h
+  ${GENERATED_DIR}/notification/v1/notification.grpc.pb.h
+  ${GENERATED_DIR}/communication/v1/call.pb.h
   ${GENERATED_DIR}/communication/v1/chat.pb.h)
 
 file(MAKE_DIRECTORY ${GENERATED_DIR})
@@ -92,8 +114,8 @@ add_custom_command(
   COMMAND ${COMMUNICATION_PROTOC}
     --proto_path=${CONTRACTS_DIR}
     --cpp_out=${GENERATED_DIR}
-    ${CHAT_PROTO_FILE}
-  DEPENDS ${GRPC_PROTO_FILES} ${CHAT_PROTO_FILE}
+    ${CHAT_PROTO_FILES}
+  DEPENDS ${GRPC_PROTO_FILES} ${CHAT_PROTO_FILES}
   COMMENT "Generating C++ stubs from the pinned contract"
   VERBATIM)
 
@@ -124,15 +146,20 @@ target_compile_definitions(communication_mqtt_cpp INTERFACE
 add_library(communication_adapters STATIC
   auth/JwksPrincipalAuthenticator.cpp
   cache/RedisPresenceAndUnreadStore.cpp
+  grpc/GrpcCallWakeupNotifier.cpp
+  grpc/GrpcOrderCallAuthorizer.cpp
   grpc/GrpcPrincipalDirectory.cpp
   http/CommunicationController.cpp
   http/HealthController.cpp
   http/RequestWorkers.cpp
+  ice/CloudflareTurnIceProvider.cpp
+  ice/CoturnHmacIceProvider.cpp
   mqtt/MqttCommandDispatcher.cpp
   mqtt/MqttMessageBroadcaster.cpp
   mqtt/MqttOutboxConsumer.cpp
   observability/Metrics.cpp
   persistence/DatabasePool.cpp
+  persistence/PostgresCallRepository.cpp
   persistence/PostgresConversationRepository.cpp
   persistence/PostgresMessageRepository.cpp
   persistence/PostgresReadStateRepository.cpp

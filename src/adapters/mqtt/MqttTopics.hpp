@@ -12,6 +12,7 @@ namespace communication::adapters::mqtt {
 enum class InboundTopicKind : std::uint8_t {
     kOutbox,
     kRead,
+    kCall,
     kClientConnected,
     kClientDisconnected,
 };
@@ -42,12 +43,23 @@ struct ParsedInboundTopic {
     return std::string(prefix) + "/principals/" + principal.Value() + "/replies";
 }
 
+[[nodiscard]] inline std::string CallsTopic(
+    std::string_view prefix,
+    const domain::PrincipalId& principal
+) {
+    return std::string(prefix) + "/principals/" + principal.Value() + "/calls";
+}
+
 [[nodiscard]] inline std::string SharedOutboxFilter(std::string_view prefix) {
     return "$share/communication/" + std::string(prefix) + "/principals/+/outbox";
 }
 
 [[nodiscard]] inline std::string SharedReadFilter(std::string_view prefix) {
     return "$share/communication/" + std::string(prefix) + "/principals/+/read";
+}
+
+[[nodiscard]] inline std::string SharedCallFilter(std::string_view prefix) {
+    return "$share/communication/" + std::string(prefix) + "/principals/+/call";
 }
 
 [[nodiscard]] inline std::string SharedConnectedFilter() {
@@ -96,6 +108,12 @@ struct ParsedInboundTopic {
         if (channel == "read") {
             return ParsedInboundTopic{
                 .kind = InboundTopicKind::kRead,
+                .identifier = std::string(principal),
+            };
+        }
+        if (channel == "call") {
+            return ParsedInboundTopic{
+                .kind = InboundTopicKind::kCall,
                 .identifier = std::string(principal),
             };
         }

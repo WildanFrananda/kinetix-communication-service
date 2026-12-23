@@ -162,7 +162,7 @@ TEST(CommunicationIntegrationTest, EndToEndMqttOutboxReadReceiptDeduplicationAnd
     ASSERT_TRUE(applied.has_value()) << applied.error();
     ASSERT_TRUE((*pool)->CheckReady());
     (*pool)->Connection().unprepared(
-        "TRUNCATE TABLE conversation_read_states, messages, conversations CASCADE"
+        "TRUNCATE TABLE calls, conversation_read_states, messages, conversations CASCADE"
     );
 
     auto redis_ep = adapters::cache::ParseRedisUrl(redis_url);

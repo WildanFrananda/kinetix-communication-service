@@ -9,6 +9,7 @@
 #include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
+#include <json/json.h>
 #include <trantor/utils/Logger.h>
 
 namespace communication::adapters::cache {
@@ -36,6 +37,99 @@ using domain::CommunicationError;
     const domain::ConversationId& conversation
 ) {
     return "communication:unread_meta:" + principal.Value() + ":" + conversation.Value();
+}
+
+[[nodiscard]] std::string ActiveCallKey(const domain::PrincipalId& principal) {
+    return "communication:call:active:" + principal.Value();
+}
+
+[[nodiscard]] std::string CallRateKey(const domain::PrincipalId& caller) {
+    return "communication:call:rate:" + caller.Value();
+}
+
+[[nodiscard]] std::string CallOfferKey(const domain::CallId& call_id) {
+    return "communication:call:offer:" + call_id.Value();
+}
+
+[[nodiscard]] std::string CallIceKey(const domain::CallId& call_id) {
+    return "communication:call:ice:" + call_id.Value();
+}
+
+constexpr const char* kLuaAcquireCallLock =
+    "local call_id = ARGV[1] "
+    "local ttl = tonumber(ARGV[2]) "
+    "local c1 = redis.call('GET', KEYS[1]) "
+    "local c2 = redis.call('GET', KEYS[2]) "
+    "if (c1 and c1 ~= call_id) or (c2 and c2 ~= call_id) then "
+    "  return 0 "
+    "end "
+    "redis.call('SET', KEYS[1], call_id, 'EX', ttl) "
+    "redis.call('SET', KEYS[2], call_id, 'EX', ttl) "
+    "return 1";
+
+constexpr const char* kLuaReleaseCallLock =
+    "local call_id = ARGV[1] "
+    "if redis.call('GET', KEYS[1]) == call_id then "
+    "  redis.call('DEL', KEYS[1]) "
+    "end "
+    "if redis.call('GET', KEYS[2]) == call_id then "
+    "  redis.call('DEL', KEYS[2]) "
+    "end "
+    "return 1";
+
+constexpr const char* kLuaStartCallRate =
+    "local max_calls = tonumber(ARGV[1]) "
+    "local window = tonumber(ARGV[2]) "
+    "local count = redis.call('INCR', KEYS[1]) "
+    "if count == 1 then "
+    "  redis.call('EXPIRE', KEYS[1], window) "
+    "end "
+    "if count > max_calls then "
+    "  return 0 "
+    "end "
+    "return 1";
+
+constexpr const char* kLuaAppendIceCandidate =
+    "local max_len = tonumber(ARGV[2]) "
+    "local ttl = tonumber(ARGV[3]) "
+    "if redis.call('LLEN', KEYS[1]) < max_len then "
+    "  redis.call('RPUSH', KEYS[1], ARGV[1]) "
+    "end "
+    "redis.call('EXPIRE', KEYS[1], ttl) "
+    "return 1";
+
+[[nodiscard]] std::string SerializeIceCandidate(const domain::IceCandidateData& candidate) {
+    Json::Value obj(Json::objectValue);
+    obj["candidate"] = candidate.candidate;
+    obj["sdpMid"] = candidate.sdp_mid;
+    obj["sdpMLineIndex"] = candidate.sdp_mline_index;
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    return Json::writeString(writer, obj);
+}
+
+[[nodiscard]] std::optional<domain::IceCandidateData> DeserializeIceCandidate(
+    std::string_view raw
+) {
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+
+    Json::Value obj;
+    std::string errors;
+    if (!reader->parse(raw.data(), raw.data() + raw.size(), &obj, &errors) || !obj.isObject()) {
+        return std::nullopt;
+    }
+    if (!obj.isMember("candidate") || !obj["candidate"].isString() ||
+        !obj.isMember("sdpMid") || !obj["sdpMid"].isString() ||
+        !obj.isMember("sdpMLineIndex") || !obj["sdpMLineIndex"].isInt()) {
+        return std::nullopt;
+    }
+    return domain::IceCandidateData::From(
+        obj["candidate"].asString(),
+        obj["sdpMid"].asString(),
+        obj["sdpMLineIndex"].asInt()
+    );
 }
 
 constexpr const char* kLuaConnect =
@@ -538,9 +632,8 @@ std::optional<std::string> RedisPresenceAndUnreadStore::ReadExactLocked(std::siz
 }
 
 std::expected<RedisPresenceAndUnreadStore::RespValue, CommunicationError>
-RedisPresenceAndUnreadStore::CommandLocked(const std::vector<std::string>& args) {
-    const std::string encoded = EncodeRespCommand(args);
-    if (!WriteAllLocked(encoded)) {
+RedisPresenceAndUnreadStore::ReadRespValueLocked(int depth) {
+    if (depth > 4) {
         return std::unexpected(CommunicationError::kDependencyUnavailable);
     }
 
@@ -587,8 +680,38 @@ RedisPresenceAndUnreadStore::CommandLocked(const std::vector<std::string>& args)
             .text = bulk->substr(0, static_cast<std::size_t>(len)),
         };
     }
+    if (prefix == '*') {
+        std::int64_t count = 0;
+        const auto [ptr, ec] =
+            std::from_chars(payload.data(), payload.data() + payload.size(), count);
+        if (ec != std::errc{} || ptr != payload.data() + payload.size()) {
+            return std::unexpected(CommunicationError::kDependencyUnavailable);
+        }
+        if (count < 0) {
+            return RespValue{.kind = RespValue::Kind::kNull};
+        }
+        RespValue array{.kind = RespValue::Kind::kArray};
+        array.elements.reserve(static_cast<std::size_t>(count));
+        for (std::int64_t i = 0; i < count; ++i) {
+            auto item = ReadRespValueLocked(depth + 1);
+            if (!item) {
+                return std::unexpected(item.error());
+            }
+            array.elements.push_back(std::move(*item));
+        }
+        return array;
+    }
 
     return std::unexpected(CommunicationError::kDependencyUnavailable);
+}
+
+std::expected<RedisPresenceAndUnreadStore::RespValue, CommunicationError>
+RedisPresenceAndUnreadStore::CommandLocked(const std::vector<std::string>& args) {
+    const std::string encoded = EncodeRespCommand(args);
+    if (!WriteAllLocked(encoded)) {
+        return std::unexpected(CommunicationError::kDependencyUnavailable);
+    }
+    return ReadRespValueLocked(0);
 }
 
 std::expected<RedisPresenceAndUnreadStore::RespValue, CommunicationError>
@@ -775,6 +898,158 @@ RedisPresenceAndUnreadStore::GetUnread(
         return std::optional<std::int64_t>{};
     }
     return std::optional<std::int64_t>{parsed};
+}
+
+std::expected<ports::CallLockOutcome, CommunicationError>
+RedisPresenceAndUnreadStore::AcquireActiveCall(
+    const domain::PrincipalId& caller,
+    const domain::PrincipalId& callee,
+    const domain::CallId& call_id,
+    std::chrono::seconds ttl
+) {
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaAcquireCallLock,
+            "2",
+            ActiveCallKey(caller),
+            ActiveCallKey(callee),
+            call_id.Value(),
+            std::to_string(ttl.count()),
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return reply->integer == 1 ? ports::CallLockOutcome::kAcquired : ports::CallLockOutcome::kBusy;
+}
+
+std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::ReleaseActiveCall(
+    const domain::PrincipalId& caller,
+    const domain::PrincipalId& callee,
+    const domain::CallId& call_id
+) {
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaReleaseCallLock,
+            "2",
+            ActiveCallKey(caller),
+            ActiveCallKey(callee),
+            call_id.Value(),
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return {};
+}
+
+std::expected<bool, CommunicationError> RedisPresenceAndUnreadStore::CheckAndRecordStartRate(
+    const domain::PrincipalId& caller,
+    std::int64_t max_per_window,
+    std::chrono::seconds window
+) {
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaStartCallRate,
+            "1",
+            CallRateKey(caller),
+            std::to_string(max_per_window),
+            std::to_string(window.count()),
+        },
+        false
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return reply->integer == 1;
+}
+
+std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::StoreOffer(
+    const domain::CallId& call_id,
+    const domain::SdpPayload& offer,
+    std::chrono::seconds ttl
+) {
+    const auto reply = Execute(
+        {"SET", CallOfferKey(call_id), offer.Value(), "EX", std::to_string(ttl.count())},
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return {};
+}
+
+std::expected<std::optional<std::string>, CommunicationError> RedisPresenceAndUnreadStore::GetOffer(
+    const domain::CallId& call_id
+) {
+    const auto reply = Execute({"GET", CallOfferKey(call_id)}, true);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    if (reply->kind == RespValue::Kind::kNull) {
+        return std::optional<std::string>{};
+    }
+    return std::optional<std::string>{reply->text};
+}
+
+std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::AppendEarlyIceCandidate(
+    const domain::CallId& call_id,
+    const domain::IceCandidateData& candidate,
+    std::chrono::seconds ttl,
+    std::size_t max_candidates
+) {
+    const auto reply = Execute(
+        {
+            "EVAL",
+            kLuaAppendIceCandidate,
+            "1",
+            CallIceKey(call_id),
+            SerializeIceCandidate(candidate),
+            std::to_string(max_candidates),
+            std::to_string(ttl.count()),
+        },
+        true
+    );
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return {};
+}
+
+std::expected<std::vector<domain::IceCandidateData>, CommunicationError>
+RedisPresenceAndUnreadStore::GetEarlyIceCandidates(const domain::CallId& call_id) {
+    const auto reply = Execute({"LRANGE", CallIceKey(call_id), "0", "-1"}, true);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    if (reply->kind != RespValue::Kind::kArray) {
+        return std::vector<domain::IceCandidateData>{};
+    }
+    std::vector<domain::IceCandidateData> out;
+    out.reserve(reply->elements.size());
+    for (const auto& entry : reply->elements) {
+        if (entry.kind == RespValue::Kind::kBulkString) {
+            if (auto parsed = DeserializeIceCandidate(entry.text)) {
+                out.push_back(std::move(*parsed));
+            }
+        }
+    }
+    return out;
+}
+
+std::expected<void, CommunicationError> RedisPresenceAndUnreadStore::ClearCallEphemeral(
+    const domain::CallId& call_id
+) {
+    const auto reply = Execute({"DEL", CallOfferKey(call_id), CallIceKey(call_id)}, true);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return {};
 }
 
 }  // namespace communication::adapters::cache

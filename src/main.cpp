@@ -1,11 +1,15 @@
 #include <QCoreApplication>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <drogon/drogon.h>
 #include <grpcpp/create_channel.h>
@@ -13,15 +17,20 @@
 
 #include "adapters/auth/JwksPrincipalAuthenticator.hpp"
 #include "adapters/cache/RedisPresenceAndUnreadStore.hpp"
+#include "adapters/grpc/GrpcCallWakeupNotifier.hpp"
+#include "adapters/grpc/GrpcOrderCallAuthorizer.hpp"
 #include "adapters/grpc/GrpcPrincipalDirectory.hpp"
 #include "adapters/http/CommunicationController.hpp"
 #include "adapters/http/HealthController.hpp"
 #include "adapters/http/RequestWorkers.hpp"
+#include "adapters/ice/CloudflareTurnIceProvider.hpp"
+#include "adapters/ice/CoturnHmacIceProvider.hpp"
 #include "adapters/mqtt/MqttCommandDispatcher.hpp"
 #include "adapters/mqtt/MqttMessageBroadcaster.hpp"
 #include "adapters/mqtt/MqttOutboxConsumer.hpp"
 #include "adapters/observability/Metrics.hpp"
 #include "adapters/persistence/DatabasePool.hpp"
+#include "adapters/persistence/PostgresCallRepository.hpp"
 #include "adapters/persistence/PostgresConversationRepository.hpp"
 #include "adapters/persistence/PostgresMessageRepository.hpp"
 #include "adapters/persistence/PostgresReadStateRepository.hpp"
@@ -29,9 +38,13 @@
 #include "adapters/system/Settings.hpp"
 #include "adapters/system/SystemClock.hpp"
 #include "adapters/system/UuidIdentifierSource.hpp"
+#include "app/GetCall.hpp"
+#include "app/ListCalls.hpp"
 #include "app/ListConversations.hpp"
 #include "app/ListMessages.hpp"
+#include "app/ManageCall.hpp"
 #include "app/MarkConversationRead.hpp"
+#include "app/MintIceServers.hpp"
 #include "app/OpenConversation.hpp"
 #include "app/SendMessage.hpp"
 
@@ -47,21 +60,50 @@ namespace {
     return contents.str();
 }
 
-[[nodiscard]] std::shared_ptr<grpc::Channel> IdentityChannel(
-    const communication::adapters::system::Settings& settings
+[[nodiscard]] std::shared_ptr<grpc::ChannelCredentials> MutualTlsCredentials(
+    const std::string& pki_directory
 ) {
     grpc::SslCredentialsOptions tls;
-    tls.pem_root_certs = ReadFile(settings.pki_directory + "/ca.pem");
-    tls.pem_cert_chain = ReadFile(settings.pki_directory + "/tls.crt");
-    tls.pem_private_key = ReadFile(settings.pki_directory + "/tls.key");
+    tls.pem_root_certs = ReadFile(pki_directory + "/ca.pem");
+    tls.pem_cert_chain = ReadFile(pki_directory + "/tls.crt");
+    tls.pem_private_key = ReadFile(pki_directory + "/tls.key");
 
     if (tls.pem_root_certs.empty() || tls.pem_cert_chain.empty() || tls.pem_private_key.empty()) {
-        LOG_FATAL << "the PKI directory " << settings.pki_directory
+        LOG_FATAL << "the PKI directory " << pki_directory
                   << " does not hold ca.pem, tls.crt and tls.key";
         return nullptr;
     }
 
-    return grpc::CreateChannel(settings.identity_endpoint, grpc::SslCredentials(tls));
+    return grpc::SslCredentials(tls);
+}
+
+[[nodiscard]] std::shared_ptr<communication::ports::IIceServerProvider> BuildIceProvider(
+    const communication::adapters::system::Settings& settings,
+    std::shared_ptr<communication::ports::IClock> clock
+) {
+    if (settings.ice_provider == "cloudflare") {
+        return std::make_shared<communication::adapters::ice::CloudflareTurnIceProvider>(
+            communication::adapters::ice::CloudflareTurnIceProvider::Config{
+                .api_base_url = settings.cloudflare_turn_api_base,
+                .turn_key_id = settings.cloudflare_turn_key_id,
+                .api_token = settings.cloudflare_turn_api_token,
+                .policy = settings.ice_transport_policy,
+                .ttl = settings.turn_ttl,
+                .timeout = settings.cloudflare_turn_timeout,
+            },
+            std::move(clock)
+        );
+    }
+
+    return std::make_shared<communication::adapters::ice::CoturnHmacIceProvider>(
+        communication::adapters::ice::CoturnHmacIceProvider::Config{
+            .turn_urls = settings.turn_urls,
+            .shared_secret = settings.turn_secret,
+            .policy = settings.ice_transport_policy,
+            .ttl = settings.turn_ttl,
+        },
+        std::move(clock)
+    );
 }
 
 [[nodiscard]] int RunMigrations() {
@@ -122,10 +164,15 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    const auto identity = IdentityChannel(*settings);
-    if (!identity) {
+    const auto grpc_creds = MutualTlsCredentials(settings->pki_directory);
+    if (!grpc_creds) {
         return EXIT_FAILURE;
     }
+    const auto identity = grpc::CreateChannel(settings->identity_endpoint, grpc_creds);
+    const auto order_channel = grpc::CreateChannel(settings->order_endpoint, grpc_creds);
+    const auto matching_channel = grpc::CreateChannel(settings->matching_endpoint, grpc_creds);
+    const auto notification_channel =
+        grpc::CreateChannel(settings->notification_endpoint, grpc_creds);
 
     auto metrics = std::make_shared<communication::adapters::observability::Metrics>();
     auto clock = std::make_shared<communication::adapters::system::SystemClock>();
@@ -139,6 +186,8 @@ int main(int argc, char* argv[]) {
         std::make_shared<communication::adapters::persistence::PostgresMessageRepository>(*pool);
     auto read_states =
         std::make_shared<communication::adapters::persistence::PostgresReadStateRepository>(*pool);
+    auto calls =
+        std::make_shared<communication::adapters::persistence::PostgresCallRepository>(*pool);
 
     auto presence_unread =
         std::make_shared<communication::adapters::cache::RedisPresenceAndUnreadStore>(
@@ -158,6 +207,18 @@ int main(int argc, char* argv[]) {
         identity,
         settings->identity_deadline
     );
+    auto call_authorizer = std::make_shared<communication::adapters::grpc::GrpcOrderCallAuthorizer>(
+        order_channel,
+        matching_channel,
+        clock,
+        settings->call_grpc_deadline,
+        settings->courier_grace_window
+    );
+    auto call_wakeup = std::make_shared<communication::adapters::grpc::GrpcCallWakeupNotifier>(
+        notification_channel,
+        settings->call_grpc_deadline
+    );
+    auto ice_provider = BuildIceProvider(*settings, clock);
 
     auto authenticator =
         std::make_shared<communication::adapters::auth::JwksPrincipalAuthenticator>(
@@ -220,6 +281,25 @@ int main(int argc, char* argv[]) {
         read_states,
         presence_unread
     );
+    auto manage_call = std::make_shared<communication::app::ManageCall>(
+        conversations,
+        calls,
+        presence_unread,
+        call_authorizer,
+        ice_provider,
+        broadcaster,
+        call_wakeup,
+        identifiers,
+        clock
+    );
+    auto mint_ice_servers = std::make_shared<communication::app::MintIceServers>(
+        conversations,
+        calls,
+        call_authorizer,
+        ice_provider
+    );
+    auto get_call = std::make_shared<communication::app::GetCall>(calls, presence_unread);
+    auto list_calls = std::make_shared<communication::app::ListCalls>(conversations, calls);
 
     auto http_workers = std::make_shared<communication::adapters::http::RequestWorkers>(
         settings->worker_threads,
@@ -236,7 +316,8 @@ int main(int argc, char* argv[]) {
         send,
         mark_read,
         presence_unread,
-        metrics
+        metrics,
+        manage_call
     );
 
     auto consumer = std::make_shared<communication::adapters::mqtt::MqttOutboxConsumer>(
@@ -262,8 +343,31 @@ int main(int argc, char* argv[]) {
         open,
         list_messages,
         list_conversations,
+        mint_ice_servers,
+        get_call,
+        list_calls,
         http_workers
     );
+
+    std::atomic<bool> sweeper_stop{false};
+    std::mutex sweeper_mutex;
+    std::condition_variable sweeper_cv;
+    std::thread call_sweeper([&] {
+        std::unique_lock lock(sweeper_mutex);
+        while (!sweeper_stop.load(std::memory_order_acquire)) {
+            if (sweeper_cv.wait_for(lock, settings->call_sweep_interval, [&] {
+                    return sweeper_stop.load(std::memory_order_acquire);
+                })) {
+                break;
+            }
+            lock.unlock();
+            const std::size_t swept = manage_call->SweepExpiredCalls();
+            if (swept > 0) {
+                metrics->AddCallsSwept(static_cast<std::uint64_t>(swept));
+            }
+            lock.lock();
+        }
+    });
 
     auto health = std::make_shared<communication::adapters::http::HealthController>(
         [db_pool = *pool, authenticator, broadcaster, consumer, presence_unread]() {
@@ -291,6 +395,11 @@ int main(int argc, char* argv[]) {
 
     drogon::app().run();
 
+    sweeper_stop.store(true, std::memory_order_release);
+    sweeper_cv.notify_all();
+    if (call_sweeper.joinable()) {
+        call_sweeper.join();
+    }
     consumer->Stop();
     broadcaster->Stop();
     return EXIT_SUCCESS;

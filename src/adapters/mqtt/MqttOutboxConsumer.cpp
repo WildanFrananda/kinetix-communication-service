@@ -67,6 +67,7 @@ bool MqttOutboxConsumer::IsConnected() const noexcept {
 void MqttOutboxConsumer::SubscribeAll() {
     client_->subscribe(SharedOutboxFilter(settings_.topic_prefix), ::MQTT_NS::qos::at_least_once);
     client_->subscribe(SharedReadFilter(settings_.topic_prefix), ::MQTT_NS::qos::at_least_once);
+    client_->subscribe(SharedCallFilter(settings_.topic_prefix), ::MQTT_NS::qos::at_least_once);
     client_->subscribe(SharedConnectedFilter(), ::MQTT_NS::qos::at_most_once);
     client_->subscribe(SharedDisconnectedFilter(), ::MQTT_NS::qos::at_most_once);
 }

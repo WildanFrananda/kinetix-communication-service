@@ -25,7 +25,9 @@ add_executable(communication_unit_tests
   unit/ListMessagesTest.cpp
   unit/ListConversationsTest.cpp
   unit/MqttTopicsTest.cpp
-  unit/UuidIdentifierSourceTest.cpp)
+  unit/UuidIdentifierSourceTest.cpp
+  unit/CallDomainTest.cpp
+  unit/ManageCallTest.cpp)
 target_link_libraries(communication_unit_tests PRIVATE
   communication_app communication_test_support GTest::gtest GTest::gmock GTest::gtest_main)
 
@@ -36,7 +38,8 @@ if(COMMUNICATION_BUILD_ADAPTERS)
   add_executable(communication_adapter_tests
     adapters/JwksPrincipalAuthenticatorTest.cpp
     adapters/MqttCommandDispatcherTest.cpp
-    adapters/ChatWireAndSettingsTest.cpp)
+    adapters/ChatWireAndSettingsTest.cpp
+    adapters/VoiceCallingAdaptersTest.cpp)
   target_link_libraries(communication_adapter_tests PRIVATE
     communication_adapters communication_test_support communication_warnings
     GTest::gtest GTest::gmock GTest::gtest_main)

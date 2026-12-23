@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/CallId.hpp"
 #include "domain/ConversationId.hpp"
 #include "domain/MessageId.hpp"
 
@@ -16,6 +17,7 @@ class IIdentifierSource {
 
     [[nodiscard]] virtual domain::ConversationId NewConversationId() = 0;
     [[nodiscard]] virtual domain::MessageId NewMessageId() = 0;
+    [[nodiscard]] virtual domain::CallId NewCallId() = 0;
 
   protected:
     IIdentifierSource() = default;

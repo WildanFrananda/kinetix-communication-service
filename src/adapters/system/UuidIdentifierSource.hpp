@@ -23,6 +23,10 @@ class UuidIdentifierSource final : public ports::IIdentifierSource {
         return Make<domain::MessageId>();
     }
 
+    [[nodiscard]] domain::CallId NewCallId() override {
+        return Make<domain::CallId>();
+    }
+
   private:
     static constexpr std::array<char, 16> kHex{
         '0', '1', '2', '3', '4', '5', '6', '7',

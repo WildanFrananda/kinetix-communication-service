@@ -22,9 +22,15 @@ class CountingIdentifierSource final : public ports::IIdentifierSource {
         return *domain::MessageId::From("msg-" + std::to_string(messages_));
     }
 
+    [[nodiscard]] domain::CallId NewCallId() override {
+        ++calls_;
+        return *domain::CallId::From("call-" + std::to_string(calls_));
+    }
+
   private:
     int conversations_ = 0;
     int messages_ = 0;
+    int calls_ = 0;
 };
 
 }  // namespace communication::testing

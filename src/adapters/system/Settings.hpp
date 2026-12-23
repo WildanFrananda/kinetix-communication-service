@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <expected>
 #include <string>
+#include <vector>
+
+#include "domain/IceServerConfig.hpp"
 
 namespace communication::adapters::system {
 
@@ -19,6 +22,21 @@ struct Settings {
     std::string database_url;
     std::string identity_endpoint;
     std::chrono::milliseconds identity_deadline{1500};
+    std::string order_endpoint;
+    std::string matching_endpoint;
+    std::string notification_endpoint;
+    std::chrono::milliseconds call_grpc_deadline{1500};
+    std::string ice_provider;
+    domain::IceTransportPolicy ice_transport_policy{domain::IceTransportPolicy::kRelay};
+    std::vector<std::string> turn_urls;
+    std::string turn_secret;
+    std::string cloudflare_turn_key_id;
+    std::string cloudflare_turn_api_token;
+    std::string cloudflare_turn_api_base{"https://rtc.live.cloudflare.com"};
+    std::chrono::milliseconds cloudflare_turn_timeout{3000};
+    std::chrono::seconds turn_ttl{900};
+    std::chrono::seconds courier_grace_window{1800};
+    std::chrono::seconds call_sweep_interval{5};
     std::string identity_jwks_url;
     std::string jwt_issuer;
     std::string jwt_audience;
