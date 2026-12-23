@@ -48,6 +48,30 @@ class Metrics {
         read_transient_error_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void IncCallAccepted() noexcept {
+        call_accepted_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void IncCallDuplicate() noexcept {
+        call_duplicate_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void IncCallRefused() noexcept {
+        call_refused_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void IncCallRedelivered() noexcept {
+        call_redelivered_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void IncCallTransientError() noexcept {
+        call_transient_error_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void AddCallsSwept(std::uint64_t count) noexcept {
+        calls_swept_.fetch_add(count, std::memory_order_relaxed);
+    }
+
     void IncPresenceConnected() noexcept {
         presence_connected_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -93,6 +117,12 @@ class Metrics {
     std::atomic<std::uint64_t> read_refused_{0};
     std::atomic<std::uint64_t> read_redelivered_{0};
     std::atomic<std::uint64_t> read_transient_error_{0};
+    std::atomic<std::uint64_t> call_accepted_{0};
+    std::atomic<std::uint64_t> call_duplicate_{0};
+    std::atomic<std::uint64_t> call_refused_{0};
+    std::atomic<std::uint64_t> call_redelivered_{0};
+    std::atomic<std::uint64_t> call_transient_error_{0};
+    std::atomic<std::uint64_t> calls_swept_{0};
     std::atomic<std::uint64_t> presence_connected_{0};
     std::atomic<std::uint64_t> presence_disconnected_{0};
     std::atomic<std::uint64_t> worker_rejected_{0};

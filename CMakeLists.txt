@@ -51,7 +51,11 @@ add_library(communication_app STATIC
   src/app/SendMessage.cpp
   src/app/MarkConversationRead.cpp
   src/app/ListMessages.cpp
-  src/app/ListConversations.cpp)
+  src/app/ListConversations.cpp
+  src/app/MintIceServers.cpp
+  src/app/ManageCall.cpp
+  src/app/GetCall.cpp
+  src/app/ListCalls.cpp)
 target_include_directories(communication_app PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
 target_link_libraries(communication_app PUBLIC communication_domain PRIVATE communication_warnings)

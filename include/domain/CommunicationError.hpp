@@ -16,6 +16,11 @@ enum class CommunicationError : std::uint8_t {
     kDependencyUnavailable,
     kConversationAlreadyExists,
     kCorruptRecord,
+    kCallNotFound,
+    kCallNotPermitted,
+    kCalleeBusy,
+    kInvalidCallState,
+    kRateLimited,
 };
 
 [[nodiscard]] constexpr std::string_view Describe(CommunicationError error) noexcept {
@@ -40,6 +45,16 @@ enum class CommunicationError : std::uint8_t {
             return "conversation_already_exists";
         case CommunicationError::kCorruptRecord:
             return "corrupt_record";
+        case CommunicationError::kCallNotFound:
+            return "call_not_found";
+        case CommunicationError::kCallNotPermitted:
+            return "call_not_permitted";
+        case CommunicationError::kCalleeBusy:
+            return "callee_busy";
+        case CommunicationError::kInvalidCallState:
+            return "invalid_call_state";
+        case CommunicationError::kRateLimited:
+            return "rate_limited";
     }
     return "unknown";
 }

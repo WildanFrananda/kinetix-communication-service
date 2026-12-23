@@ -141,7 +141,7 @@ struct TestFixture {
         }
 
         (*pool)->Connection().unprepared(
-            "TRUNCATE TABLE conversation_read_states, messages, conversations CASCADE"
+            "TRUNCATE TABLE calls, conversation_read_states, messages, conversations CASCADE"
         );
 
         return TestFixture{

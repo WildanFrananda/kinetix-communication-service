@@ -276,22 +276,37 @@ void MqttMessageBroadcaster::Stop() {
     network_.join();
 }
 
-std::future<bool> MqttMessageBroadcaster::PublishTo(std::string topic, std::string payload) {
+std::future<bool> MqttMessageBroadcaster::PublishTo(
+    std::string topic,
+    std::string payload,
+    std::uint32_t expiry_seconds
+) {
     auto promise = std::make_shared<std::promise<bool>>();
     auto done = promise->get_future();
 
     boost::asio::post(
         io_,
-        [this, topic = std::move(topic), payload = std::move(payload), promise = std::move(promise)]() mutable {
+        [this,
+         topic = std::move(topic),
+         payload = std::move(payload),
+         expiry_seconds,
+         promise = std::move(promise)]() mutable {
             if (!connected_.load(std::memory_order_acquire)) {
                 promise->set_value(false);
                 return;
             }
             try {
+                ::MQTT_NS::v5::properties props;
+                if (expiry_seconds > 0) {
+                    props.push_back(
+                        ::MQTT_NS::v5::property::message_expiry_interval(expiry_seconds)
+                    );
+                }
                 const auto id = client_->publish(
                     std::move(topic),
                     std::move(payload),
-                    ::MQTT_NS::qos::at_least_once
+                    ::MQTT_NS::qos::at_least_once,
+                    std::move(props)
                 );
                 awaiting_.emplace(id, std::move(promise));
             } catch (const std::exception& e) {
@@ -360,6 +375,25 @@ std::expected<void, CommunicationError> MqttMessageBroadcaster::PublishReadRecei
 
     LOG_WARN << "mqtt did not acknowledge read receipt for conversation "
              << conversation.Id().Value();
+    return std::unexpected(CommunicationError::kDependencyUnavailable);
+}
+
+std::expected<void, CommunicationError> MqttMessageBroadcaster::PublishCallSignal(
+    const domain::PrincipalId& recipient,
+    const ports::CallSignal& signal
+) {
+    const std::string payload = wire::SerializeBinary(wire::ToProto(signal));
+    auto published =
+        PublishTo(CallsTopic(settings_.topic_prefix, recipient), payload, signal.expiry_seconds);
+
+    const auto deadline = std::chrono::steady_clock::now() + settings_.acknowledgement_timeout;
+    const bool ok = published.wait_until(deadline) == std::future_status::ready && published.get();
+    if (ok) {
+        return {};
+    }
+
+    LOG_WARN << "mqtt did not acknowledge call signal for call " << signal.call.Id().Value()
+             << " to " << recipient.Value();
     return std::unexpected(CommunicationError::kDependencyUnavailable);
 }
 

@@ -5,6 +5,7 @@
 #include <string_view>
 #include <utility>
 
+#include "communication/v1/call.pb.h"
 #include "communication/v1/chat.pb.h"
 
 #include "adapters/http/HttpStatus.hpp"
@@ -26,10 +27,12 @@ using domain::CommunicationError;
     return response;
 }
 
-[[nodiscard]] drogon::HttpResponsePtr Failure(CommunicationError error) {
-    const auto external_error = error == CommunicationError::kNotAParticipant
-                                    ? CommunicationError::kConversationNotFound
-                                    : error;
+[[nodiscard]] drogon::HttpResponsePtr Failure(
+    CommunicationError error,
+    CommunicationError not_participant_alias = CommunicationError::kConversationNotFound
+) {
+    const auto external_error =
+        error == CommunicationError::kNotAParticipant ? not_participant_alias : error;
     return JsonResponse(wire::ErrorJson(external_error), HttpStatusFor(error));
 }
 
@@ -82,11 +85,17 @@ CommunicationController::CommunicationController(
     std::shared_ptr<app::OpenConversation> open,
     std::shared_ptr<app::ListMessages> messages,
     std::shared_ptr<app::ListConversations> conversations,
+    std::shared_ptr<app::MintIceServers> mint_ice_servers,
+    std::shared_ptr<app::GetCall> get_call,
+    std::shared_ptr<app::ListCalls> list_calls,
     std::shared_ptr<RequestWorkers> workers
 ) : authenticator_(std::move(authenticator)),
     open_(std::move(open)),
     messages_(std::move(messages)),
     conversations_(std::move(conversations)),
+    mint_ice_servers_(std::move(mint_ice_servers)),
+    get_call_(std::move(get_call)),
+    list_calls_(std::move(list_calls)),
     workers_(std::move(workers)) {}
 
 void CommunicationController::OpenConversation(
@@ -189,6 +198,110 @@ void CommunicationController::ListMessages(
             }
             if (!listed->empty()) {
                 response.set_next_before(listed->front().Id().Value());
+            }
+            respond(ProtoSuccess(response, drogon::k200OK));
+        })) {
+        respond(Failure(CommunicationError::kDependencyUnavailable));
+    }
+}
+
+void CommunicationController::MintIceServers(
+    const drogon::HttpRequestPtr& request,
+    std::function<void(const drogon::HttpResponsePtr&)>&& respond
+) {
+    const std::string token = BearerToken(request);
+    std::string raw_body(request->body());
+
+    if (!workers_->Submit([this, token, raw_body = std::move(raw_body), respond = std::move(respond)] {
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error()));
+                return;
+            }
+
+            const auto parsed = wire::ParseMintIceServersJson(raw_body);
+            if (!parsed) {
+                respond(Failure(parsed.error()));
+                return;
+            }
+
+            const std::string call_id =
+                parsed->has_call_id() ? parsed->call_id() : std::string();
+
+            const auto minted =
+                mint_ice_servers_->Execute(caller->Value(), parsed->conversation_id(), call_id);
+            if (!minted) {
+                respond(Failure(minted.error()));
+                return;
+            }
+
+            ::communication::v1::MintIceServersResponse response;
+            *response.mutable_ice() = wire::ToProto(*minted);
+            respond(ProtoSuccess(response, drogon::k200OK));
+        })) {
+        respond(Failure(CommunicationError::kDependencyUnavailable));
+    }
+}
+
+void CommunicationController::GetCall(
+    const drogon::HttpRequestPtr& request,
+    std::function<void(const drogon::HttpResponsePtr&)>&& respond,
+    std::string call_id
+) {
+    const std::string token = BearerToken(request);
+
+    if (!workers_->Submit([this, token, call_id = std::move(call_id), respond = std::move(respond)] {
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error(), CommunicationError::kCallNotFound));
+                return;
+            }
+
+            const auto found = get_call_->Execute(caller->Value(), call_id);
+            if (!found) {
+                respond(Failure(found.error(), CommunicationError::kCallNotFound));
+                return;
+            }
+
+            respond(ProtoSuccess(wire::ToProto(*found), drogon::k200OK));
+        })) {
+        respond(Failure(CommunicationError::kDependencyUnavailable));
+    }
+}
+
+void CommunicationController::ListCalls(
+    const drogon::HttpRequestPtr& request,
+    std::function<void(const drogon::HttpResponsePtr&)>&& respond,
+    std::string conversation
+) {
+    const std::string token = BearerToken(request);
+    const std::string before = request->getParameter("before");
+    const std::size_t limit = Limit(request);
+
+    if (!workers_->Submit([this,
+                           token,
+                           before,
+                           limit,
+                           conversation = std::move(conversation),
+                           respond = std::move(respond)] {
+            const auto caller = authenticator_->Authenticate(token);
+            if (!caller) {
+                respond(Failure(caller.error()));
+                return;
+            }
+
+            const auto listed = list_calls_->Execute(caller->Value(), conversation, before, limit);
+            if (!listed) {
+                respond(Failure(listed.error()));
+                return;
+            }
+
+            ::communication::v1::ListCallsResponse response;
+            for (const auto& call : *listed) {
+                *response.add_calls() = wire::ToProto(call);
+            }
+            if (!listed->empty()) {
+                response.set_next_before(listed->back().Id().Value());
             }
             respond(ProtoSuccess(response, drogon::k200OK));
         })) {

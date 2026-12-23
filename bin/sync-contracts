@@ -8,15 +8,22 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="https://github.com/WildanFrananda/kinetix-contracts.git"
-TAG="v1.15.0"
-COMMIT="f8d79a06aa0579046fc69445488142954ed50bd2"
+TAG="v1.16.0"
+COMMIT="cf8c783eabc29032adafbfeabcd58c5286e155c0"
 DEST="$HERE/.contracts"
 SPOKEN="$DEST/spoken"
 
 copy_spoken() {
   SRC_PROTO="$1"
   rm -rf "$SPOKEN"
-  for path in common/v1/common.proto identity/v1/identity.proto communication/v1/chat.proto; do
+  for path in \
+    common/v1/common.proto \
+    identity/v1/identity.proto \
+    order/v1/order.proto \
+    fleet/v1/fleet.proto \
+    notification/v1/notification.proto \
+    communication/v1/call.proto \
+    communication/v1/chat.proto; do
     test -f "$SRC_PROTO/$path" || {
       echo "missing proto/$path in $SRC_PROTO"
       rm -rf "$SPOKEN"

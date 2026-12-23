@@ -20,13 +20,15 @@
 #include "domain/Conversation.hpp"
 #include "domain/Message.hpp"
 #include "domain/ReadState.hpp"
+#include "ports/ICallSignalingBroadcaster.hpp"
 #include "ports/IMessageBroadcaster.hpp"
 
 #include "adapters/observability/Metrics.hpp"
 
 namespace communication::adapters::mqtt {
 
-class MqttMessageBroadcaster final : public ports::IMessageBroadcaster {
+class MqttMessageBroadcaster final : public ports::IMessageBroadcaster,
+                                     public ports::ICallSignalingBroadcaster {
   public:
     static constexpr std::chrono::seconds kConnectTimeout{10};
 
@@ -61,6 +63,11 @@ class MqttMessageBroadcaster final : public ports::IMessageBroadcaster {
         std::int64_t reader_unread_count
     ) override;
 
+    [[nodiscard]] std::expected<void, domain::CommunicationError> PublishCallSignal(
+        const domain::PrincipalId& recipient,
+        const ports::CallSignal& signal
+    ) override;
+
   private:
     using Client = decltype(::MQTT_NS::make_tls_client(
         std::declval<boost::asio::io_context&>(),
@@ -77,7 +84,11 @@ class MqttMessageBroadcaster final : public ports::IMessageBroadcaster {
     void AbortPendingConnect();
     void ScheduleReconnect();
     void FailPendingLocked();
-    [[nodiscard]] std::future<bool> PublishTo(std::string topic, std::string payload);
+    [[nodiscard]] std::future<bool> PublishTo(
+        std::string topic,
+        std::string payload,
+        std::uint32_t expiry_seconds = 0
+    );
 
     Settings settings_;
     std::shared_ptr<observability::Metrics> metrics_;

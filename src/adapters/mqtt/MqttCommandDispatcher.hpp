@@ -9,6 +9,7 @@
 #include "ports/IPresenceAndUnreadStore.hpp"
 
 #include "adapters/observability/Metrics.hpp"
+#include "app/ManageCall.hpp"
 #include "app/MarkConversationRead.hpp"
 #include "app/SendMessage.hpp"
 
@@ -29,6 +30,7 @@ class MqttCommandDispatcher {
   public:
     static constexpr std::size_t kMaxOutboxPayloadBytes = 16384;
     static constexpr std::size_t kMaxReadPayloadBytes = 512;
+    static constexpr std::size_t kMaxCallPayloadBytes = 16384;
     static constexpr std::size_t kMaxPresencePayloadBytes = 8192;
     static constexpr std::size_t kMaxCorrelationDataBytes = 256;
     static constexpr std::size_t kMaxReplyPayloadBytes = 16384;
@@ -39,7 +41,8 @@ class MqttCommandDispatcher {
         std::shared_ptr<app::SendMessage> send_message,
         std::shared_ptr<app::MarkConversationRead> mark_read,
         std::shared_ptr<ports::IPresenceAndUnreadStore> presence_unread,
-        std::shared_ptr<observability::Metrics> metrics
+        std::shared_ptr<observability::Metrics> metrics,
+        std::shared_ptr<app::ManageCall> manage_call = nullptr
     );
 
     [[nodiscard]] DispatchDecision Handle(
@@ -64,6 +67,13 @@ class MqttCommandDispatcher {
         std::string_view correlation_data
     );
 
+    [[nodiscard]] DispatchDecision HandleCall(
+        std::string_view actor,
+        std::string_view payload,
+        bool is_dup,
+        std::string_view correlation_data
+    );
+
     [[nodiscard]] DispatchDecision HandlePresence(
         bool connected,
         std::string_view topic_client_id,
@@ -76,6 +86,7 @@ class MqttCommandDispatcher {
     std::shared_ptr<app::MarkConversationRead> mark_read_;
     std::shared_ptr<ports::IPresenceAndUnreadStore> presence_unread_;
     std::shared_ptr<observability::Metrics> metrics_;
+    std::shared_ptr<app::ManageCall> manage_call_;
 };
 
 }  // namespace communication::adapters::mqtt
